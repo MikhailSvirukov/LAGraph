@@ -975,6 +975,7 @@ int LAGraph_2RpqPath_AllPaths
  *     At least one adjacency matrix must exist.
  * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
  * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[in] limits Reconstruction bounds; NULL uses the documented defaults.
  * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared on
  *     entry; may be NULL.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
@@ -1026,6 +1027,7 @@ int LAGraph_2RpqPath_AllSimple
  *     At least one adjacency matrix must exist.
  * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
  * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[in] limits Reconstruction bounds; NULL uses the documented defaults.
  * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared on
  *     entry; may be NULL.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
@@ -1055,14 +1057,14 @@ int LAGraph_2RpqPath_AllTrails
 ) ;
 
 /**
- * @brief Enumerate all shortest accepted paths to each graph endpoint.
+ * @brief Enumerate all shortest accepted paths for each source/destination pair.
  *
- * Lengths count graph edges.  Minimize separately for each destination over
- * all sources S, initial states QS and accepting states QF, retaining every
+ * Lengths count graph edges.  Minimize separately for each pair (s,t),
+ * s in S, over initial states QS and accepting states QF, retaining every
  * distinct tied graph path.  Only paths accepted by the NFA participate in
  * this minimum.  Repeated graph vertices and edges are allowed when required
  * by the language.  An accepted zero-edge path dominates longer paths to its
- * destination.
+ * source/destination pair.
  *
  * @param[out] paths Non-NULL address receiving an owned array, initially cleared
  *     to NULL.  Must not hold an unreleased result on entry.  Free successful
@@ -1080,6 +1082,7 @@ int LAGraph_2RpqPath_AllTrails
  *     At least one adjacency matrix must exist.
  * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
  * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[in] limits Reconstruction bounds; NULL uses the documented defaults.
  * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared on
  *     entry; may be NULL.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.

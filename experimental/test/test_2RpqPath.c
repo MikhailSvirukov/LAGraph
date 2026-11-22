@@ -1576,7 +1576,7 @@ static void test_shortest_later_final_state (void)
  * NFA:  -->q0 -a-> ((q1)) -a-> q1
  *
  * Shortest, S={0,2,3}: vertex 4 has two one-edge ties from sources 2 and 3.
- * Discard the two-edge route from source 0; keep its one-edge route to vertex 1.
+ * Keep the two-edge route from source 0 as the shortest for pair (0,4).
  */
 static void test_shortest_sources (void)
 {
@@ -1595,6 +1595,7 @@ static void test_shortest_sources (void)
     const ExpectedPath expected [] =
     {
         { 1, { 0, 0, 1 } },
+        { 2, { 0, 0, 1, 0, 4 } },
         { 1, { 2, 0, 4 } },
         { 1, { 3, 0, 4 } }
     } ;
@@ -2196,8 +2197,58 @@ static void test_sparse_accepting_targets (void)
     test_check_query (&query) ;
 }
 
+// All vertices are sources. Positive self-return paths remain answers for
+// a+, and roots must also accept prefixes arriving from different sources.
+static void test_shortest_any_any (void)
+{
+    const TestEdge graph[] = {{0,0,1},{1,0,2},{0,0,2},{2,0,3},{3,0,2}} ;
+    const TestEdge automaton[] = {{0,0,1},{1,0,1}} ;
+    const ExpectedPath expected[] =
+    {
+        {1,{0,0,1}}, {1,{0,0,2}}, {2,{0,0,2,0,3}},
+        {1,{1,0,2}}, {2,{1,0,2,0,3}},
+        {1,{2,0,3}}, {2,{2,0,3,0,2}},
+        {1,{3,0,2}}, {2,{3,0,2,0,3}}
+    } ;
+    const TestQuery query =
+    {
+        .graph_vertices=4, .automaton_states=2,
+        .graph_edges=graph, .graph_edge_count=ARRAY_COUNT(graph),
+        .automaton_edges=automaton, .automaton_edge_count=ARRAY_COUNT(automaton),
+        .QS={0}, .nqs=1, .QF={1}, .nqf=1, .S={0,1,2,3}, .ns=4,
+        .expected=expected, .expected_count=ARRAY_COUNT(expected),
+        .run=LAGraph_2RpqPath_AllShortestPaths
+    } ;
+    test_check_query (&query) ;
+}
+
+static void test_shortest_any_any_zero_and_ties (void)
+{
+    const TestEdge graph[] = {{0,0,1},{0,0,2},{1,0,3},{2,0,3}} ;
+    const TestEdge automaton[] = {{0,0,0}} ;
+    const ExpectedPath expected[] =
+    {
+        {0,{0}}, {0,{1}}, {0,{2}}, {0,{3}},
+        {1,{0,0,1}}, {1,{0,0,2}},
+        {1,{1,0,3}}, {1,{2,0,3}},
+        {2,{0,0,1,0,3}}, {2,{0,0,2,0,3}}
+    } ;
+    const TestQuery query =
+    {
+        .graph_vertices=4, .automaton_states=1,
+        .graph_edges=graph, .graph_edge_count=ARRAY_COUNT(graph),
+        .automaton_edges=automaton, .automaton_edge_count=ARRAY_COUNT(automaton),
+        .QS={0}, .nqs=1, .QF={0}, .nqf=1, .S={0,1,2,3}, .ns=4,
+        .expected=expected, .expected_count=ARRAY_COUNT(expected),
+        .run=LAGraph_2RpqPath_AllShortestPaths
+    } ;
+    test_check_query (&query) ;
+}
+
 TEST_LIST =
 {
+    { "RpqPath_shortest_any_any_zero_and_ties", test_shortest_any_any_zero_and_ties },
+    { "RpqPath_shortest_any_any", test_shortest_any_any },
     { "RpqPath_chain", test_chain },
     { "RpqPath_sparse_accepting_targets", test_sparse_accepting_targets },
     { "RpqPath_memo_shared_prefix", test_memo_shared_prefix },

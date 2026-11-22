@@ -1504,6 +1504,7 @@ typedef struct LG_RpqPath_CachedNode
 {
     LG_RpqPath_Node node ;
     uint64_t hash ;
+    GrB_Index origin ;             // graph source of this immutable prefix
     struct LG_RpqPath_CachedNode *hash_next, *output_next ;
 }
 LG_RpqPath_CachedNode ;
@@ -1535,12 +1536,22 @@ typedef struct LG_RpqPath_MemoEdge
 }
 LG_RpqPath_MemoEdge ;
 
+typedef struct
+{
+    GrB_Index origin ;
+    size_t length ;
+    bool used ;
+}
+LG_RpqPath_Distance ;
+
 struct LG_RpqPath_MemoCell
 {
     GrB_Index state, vertex ;
     const LG_RpqPath_Node **paths ;
     LG_RpqPath_CachedNode **index ;
-    size_t count, capacity, distance ;
+    size_t count, capacity ;
+    LG_RpqPath_Distance *distances ;
+    size_t distance_count, distance_capacity ;
     bool loaded, scheduled, distance_queued ;
     LG_RpqPath_MemoEdge *dependents ;
     LG_RpqPath_MemoCell *load_next, *distance_next ;
@@ -1699,7 +1710,6 @@ static int LG_RpqPath_MemoGet
     if (info != GrB_SUCCESS) return (info) ;
     (*cell)->state = state ;
     (*cell)->vertex = vertex ;
-    (*cell)->distance = SIZE_MAX ;
     work->memo[slot] = *cell ;
     work->memo_count++ ;
     return (GrB_SUCCESS) ;
@@ -1766,6 +1776,7 @@ static int LG_RpqPath_MemoExtend
         { .prefix = prefix, .vertex = cell->vertex,
           .label = prefix == NULL ? 0 : label,
           .length = prefix == NULL ? 0 : prefix->length + 1 },
+        .origin = prefix == NULL ? cell->vertex : LG_RpqPath_NodeStorage (prefix)->origin,
         .hash = hash, .hash_next = cell->index[slot] } ;
     cell->index[slot] = stored ;
     cell->paths[cell->count++] = &stored->node ;
@@ -2014,19 +2025,67 @@ static int LG_RpqPath_JoinRestricted
     return (GrB_SUCCESS) ;
 }
 
-static void LG_RpqPath_RelaxDistance
+// Sparse per-cell distances keyed by graph source. The same table handles
+// one or many sources; all initial NFA states for a source share one key.
+static size_t LG_RpqPath_DistanceSlot
 (
-    LG_RpqPath_Reconstruction *work, LG_RpqPath_MemoCell *cell, size_t distance
+    const LG_RpqPath_MemoCell *cell, GrB_Index origin
 )
 {
-    if (!work->shortest || distance >= cell->distance) return ;
-    cell->distance = distance ;
-    if (cell->distance_queued) return ;
-    cell->distance_queued = true ;
-    cell->distance_next = NULL ;
-    if (work->distance_tail != NULL) work->distance_tail->distance_next = cell ;
-    else work->distance_head = cell ;
-    work->distance_tail = cell ;
+    size_t slot = LG_RpqPath_Hash (origin) & (cell->distance_capacity - 1) ;
+    while (cell->distances[slot].used && cell->distances[slot].origin != origin)
+        slot = (slot + 1) & (cell->distance_capacity - 1) ;
+    return (slot) ;
+}
+
+static size_t LG_RpqPath_DistanceFrom
+(
+    const LG_RpqPath_MemoCell *cell, GrB_Index origin
+)
+{
+    if (cell == NULL || cell->distance_capacity == 0) return (SIZE_MAX) ;
+    const LG_RpqPath_Distance *entry =
+        &cell->distances[LG_RpqPath_DistanceSlot (cell, origin)] ;
+    return (entry->used ? entry->length : SIZE_MAX) ;
+}
+
+static int LG_RpqPath_RelaxDistance
+(
+    LG_RpqPath_Reconstruction *work, LG_RpqPath_MemoCell *cell,
+    GrB_Index origin, size_t distance, char *msg
+)
+{
+    if (!work->shortest || distance >= LG_RpqPath_DistanceFrom (cell, origin))
+        return (GrB_SUCCESS) ;
+    if (cell->distance_count >= cell->distance_capacity / 2)
+    {
+        if (cell->distance_capacity > SIZE_MAX / 2 / sizeof (*cell->distances))
+            return (GrB_OUT_OF_MEMORY) ;
+        size_t capacity = cell->distance_capacity == 0 ? 4 : 2 * cell->distance_capacity ;
+        LG_RpqPath_Distance *old = cell->distances, *table = NULL ;
+        int info = LAGraph_Calloc ((void **) &table, capacity, sizeof (*table), msg) ;
+        if (info != GrB_SUCCESS) return (info) ;
+        size_t old_capacity = cell->distance_capacity ;
+        cell->distances = table ;
+        cell->distance_capacity = capacity ;
+        for (size_t k = 0 ; k < old_capacity ; k++)
+            if (old[k].used)
+                table[LG_RpqPath_DistanceSlot (cell, old[k].origin)] = old[k] ;
+        LAGraph_Free ((void **) &old, NULL) ;
+    }
+    LG_RpqPath_Distance *entry =
+        &cell->distances[LG_RpqPath_DistanceSlot (cell, origin)] ;
+    if (!entry->used) cell->distance_count++ ;
+    *entry = (LG_RpqPath_Distance) { .origin = origin, .length = distance, .used = true } ;
+    if (!cell->distance_queued)
+    {
+        cell->distance_queued = true ;
+        cell->distance_next = NULL ;
+        if (work->distance_tail != NULL) work->distance_tail->distance_next = cell ;
+        else work->distance_head = cell ;
+        work->distance_tail = cell ;
+    }
+    return (GrB_SUCCESS) ;
 }
 
 // Load each cell's incoming predecessor blocks once.  Cyclic dependencies
@@ -2070,8 +2129,16 @@ static int LG_RpqPath_PrepareCell
                     .label = record->label, .dependent_next = source->dependents,
                     .allocation_next = work->edges } ;
                 work->edges = source->dependents = edge ;
-                if (source->distance != SIZE_MAX)
-                    LG_RpqPath_RelaxDistance (work, cell, source->distance + 1) ;
+                // Replay distances from an already loaded predecessor when
+                // this target registers a new dependency.
+                for (size_t d = 0 ; d < source->distance_capacity ; d++)
+                {
+                    LG_RpqPath_Distance entry = source->distances[d] ;
+                    if (!entry.used) continue ;
+                    info = LG_RpqPath_RelaxDistance (work, cell,
+                        entry.origin, entry.length + 1, msg) ;
+                    if (info != GrB_SUCCESS) return (info) ;
+                }
                 if (!source->loaded && !source->scheduled)
                 {
                     source->scheduled = true ;
@@ -2082,22 +2149,32 @@ static int LG_RpqPath_PrepareCell
         }
         if (root)
         {
-            LG_RpqPath_RelaxDistance (work, cell, 0) ;
+            info = LG_RpqPath_RelaxDistance (work, cell, cell->vertex, 0, msg) ;
+            if (info != GrB_SUCCESS) return (info) ;
             info = LG_RpqPath_MemoExtend (work, cell, NULL, 0, msg) ;
             if (info != GrB_SUCCESS) return (info) ;
         }
     }
-    // Shortest uses context-independent minimum distances.  Dependencies are
-    // settled before enumerating ties; positive edge lengths make them a DAG.
+    // Settle distances for every source before enumerating equal-length paths.
+    // Allowed edges increase distance strictly for the particular source.
     while (work->distance_head != NULL)
     {
         LG_RpqPath_MemoCell *cell = work->distance_head ;
         work->distance_head = cell->distance_next ;
         if (work->distance_head == NULL) work->distance_tail = NULL ;
         cell->distance_queued = false ;
-        for (LG_RpqPath_MemoEdge *edge = cell->dependents ; edge != NULL ;
-             edge = edge->dependent_next)
-            LG_RpqPath_RelaxDistance (work, edge->destination, cell->distance + 1) ;
+        for (size_t d = 0 ; d < cell->distance_capacity ; d++)
+        {
+            LG_RpqPath_Distance entry = cell->distances[d] ;
+            if (!entry.used) continue ;
+            for (LG_RpqPath_MemoEdge *edge = cell->dependents ; edge != NULL ;
+                 edge = edge->dependent_next)
+            {
+                int info = LG_RpqPath_RelaxDistance (work, edge->destination,
+                    entry.origin, entry.length + 1, msg) ;
+                if (info != GrB_SUCCESS) return (info) ;
+            }
+        }
     }
     return (GrB_SUCCESS) ;
 }
@@ -2120,7 +2197,8 @@ static int LG_RpqPath_Propagate
         // Cache vectors may move during recursion; immutable prefix nodes do not.
         const LG_RpqPath_Node *prefix = edge->source->paths[edge->cursor++] ;
         if (prefix->length >= work->limits.max_length || (work->shortest &&
-            prefix->length + 1 != edge->destination->distance)) continue ;
+            prefix->length + 1 != LG_RpqPath_DistanceFrom (edge->destination,
+                LG_RpqPath_NodeStorage (prefix)->origin))) continue ;
         bool accept = false ;
         info = join (prefix, edge, context, &accept, msg) ;
         if (info != GrB_SUCCESS) break ;
@@ -2287,28 +2365,22 @@ static int LG_RpqPath_ReconstructShortest
         LG_RpqPath_JoinAll, NULL, msg) ;
     if (info != GrB_SUCCESS) return (info) ;
 
-    // Keep the original count-cap behavior: filter only after enumeration.
-    // Results are grouped by endpoint, so minima and stable compaction take
-    // two linear passes per group rather than scans over all saved paths.
+    // Preserve count-cap behavior: filter after enumeration. Each endpoint
+    // pair has its own minimum across all accepting NFA states.
     size_t kept = 0 ;
-    for (size_t begin = 0 ; begin < reconstruction->count ; )
+    for (size_t k = 0 ; k < reconstruction->count ; k++)
     {
-        const LG_RpqPath_Path *first = &reconstruction->paths[begin] ;
-        GrB_Index destination = first->tail->vertex ;
-        size_t end = begin, best = SIZE_MAX ;
-        while (end < reconstruction->count)
+        LG_RpqPath_Path path = reconstruction->paths[k] ;
+        GrB_Index origin = LG_RpqPath_NodeStorage (path.tail)->origin ;
+        size_t best = SIZE_MAX ;
+        for (size_t f = 0 ; f < nqf ; f++)
         {
-            const LG_RpqPath_Path *path = &reconstruction->paths[end] ;
-            if (path->tail->vertex != destination) break ;
-            if (path->length < best) best = path->length ;
-            end++ ;
+            LG_RpqPath_MemoCell *cell = LG_RpqPath_MemoFind
+                (reconstruction, QF[f], path.tail->vertex) ;
+            size_t distance = LG_RpqPath_DistanceFrom (cell, origin) ;
+            if (distance < best) best = distance ;
         }
-        for (size_t k = begin ; k < end ; k++)
-        {
-            LG_RpqPath_Path path = reconstruction->paths[k] ;
-            if (path.length == best) reconstruction->paths[kept++] = path ;
-        }
-        begin = end ;
+        if (path.length == best) reconstruction->paths[kept++] = path ;
     }
     reconstruction->count = kept ;
     return (GrB_SUCCESS) ;
@@ -2349,6 +2421,7 @@ static int LG_RpqPath_Process
         if (cell == NULL) continue ;
         LAGraph_Free ((void **) &cell->paths, NULL) ;
         LAGraph_Free ((void **) &cell->index, NULL) ;
+        LAGraph_Free ((void **) &cell->distances, NULL) ;
         LAGraph_Free ((void **) &cell, NULL) ;
     }
     LAGraph_Free ((void **) &reconstruction.memo, NULL) ;
