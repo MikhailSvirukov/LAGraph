@@ -1,4 +1,4 @@
-// Black-box tests compiled with length=8 and count=4 to exercise both bounds
+// Black-box tests with runtime length=8 and count=4 to exercise both bounds
 // without materializing tens of thousands of long cyclic paths.
 #include <LAGraph_test.h>
 #include <LAGraphX.h>
@@ -7,8 +7,9 @@
 typedef struct { GrB_Index from; size_t label; GrB_Index to; } Edge;
 typedef int (*Query)(LAGraph_RpqPath **, size_t *, LAGraph_Graph *,
     size_t, const GrB_Index *, size_t, const GrB_Index *, size_t,
-    LAGraph_Graph *, const GrB_Index *, size_t, char *);
+    LAGraph_Graph *, const GrB_Index *, size_t, const LAGraph_RpqPathLimits *, char *);
 static char msg[LAGRAPH_MSG_LEN];
+static const LAGraph_RpqPathLimits limits = {8,4};
 
 static uint64_t element(const LAGraph_RpqPath *path, size_t slot)
 {
@@ -71,7 +72,7 @@ static void test_length_bound(void)
     const GrB_Index QS[] = {0}, QF[] = {0}, S[] = {0};
     LAGraph_RpqPath *paths = NULL; size_t count = 0;
     TEST_ASSERT(LAGraph_2RpqPath_AllPaths(&paths,&count,R,3,
-        QS,1,QF,1,G,S,1,msg) == GrB_SUCCESS);
+        QS,1,QF,1,G,S,1,&limits,msg) == GrB_SUCCESS);
     TEST_CHECK(count == 3);
     bool seen[3] = {false,false,false};
     for (size_t k = 0; k < count; k++)
@@ -106,7 +107,7 @@ static void test_count_bound(void)
     {
         LAGraph_RpqPath *paths = NULL; size_t count = 0;
         TEST_ASSERT(queries[mode](&paths,&count,R,3,
-            QS,1,QF,3,G,S,1,msg) == GrB_SUCCESS);
+            QS,1,QF,3,G,S,1,&limits,msg) == GrB_SUCCESS);
         TEST_CHECK(count == 4);
         for (size_t k = 0; k < count; k++)
         {
@@ -135,7 +136,7 @@ static void test_shortest_early_stop(void)
     const GrB_Index QS[] = {0}, QF[] = {2,3}, S[] = {0};
     LAGraph_RpqPath *paths = NULL; size_t count = 0;
     TEST_ASSERT(LAGraph_2RpqPath_AllShortestPaths(&paths,&count,R,3,
-        QS,1,QF,2,G,S,1,msg) == GrB_SUCCESS);
+        QS,1,QF,2,G,S,1,&limits,msg) == GrB_SUCCESS);
     TEST_CHECK(count == 4);
     bool seen[4] = {false,false,false,false};
     for (size_t k = 0; k < count; k++)
@@ -167,7 +168,7 @@ static void test_recursive_cycle_count_cap(void)
     const GrB_Index QS[] = {0}, QF[] = {1}, S[] = {0};
     LAGraph_RpqPath *paths = NULL; size_t count = 0;
     TEST_ASSERT(LAGraph_2RpqPath_AllPaths(&paths,&count,R,3,
-        QS,1,QF,1,G,S,1,msg) == GrB_SUCCESS);
+        QS,1,QF,1,G,S,1,&limits,msg) == GrB_SUCCESS);
     TEST_ASSERT(count == 4);
     bool seen[4] = {false,false,false,false};
     for (size_t k = 0; k < count; k++)
@@ -187,7 +188,33 @@ static void test_recursive_cycle_count_cap(void)
     release(G,R);
 }
 
+// Two calls with different limits must not affect one another.
+static void test_runtime_limits(void)
+{
+    const Edge graph[] = {{0,0,1}};
+    const Edge nfa[] = {{0,0,0}};
+    LAGraph_Graph G[3], R[3];
+    TEST_ASSERT(LAGraph_Init(msg) == GrB_SUCCESS);
+    build(G,2,graph,COUNT(graph)); build(R,1,nfa,COUNT(nfa));
+    const GrB_Index QS[] = {0}, QF[] = {0}, S[] = {0};
+    LAGraph_RpqPathLimits bounds = {0,1};
+    for (int pass = 0; pass < 3; pass++)
+    {
+        LAGraph_RpqPath *paths = NULL; size_t count = 0;
+        bounds.max_length = pass == 0 ? 0 : 1;
+        bounds.max_count = pass == 2 ? 0 : 10;
+        int info = LAGraph_2RpqPath_AllPaths(&paths,&count,R,3,
+            QS,1,QF,1,G,S,1,&bounds,msg);
+        TEST_CHECK(info == (pass == 2 ? GrB_INVALID_VALUE : GrB_SUCCESS));
+        TEST_CHECK(count == (pass == 2 ? 0 : pass == 0 ? 1 : 2));
+        if (pass == 2) TEST_CHECK(paths == NULL);
+        TEST_CHECK(LAGraph_2RpqPath_FreePaths(&paths,count,msg) == GrB_SUCCESS);
+    }
+    release(G,R);
+}
+
 TEST_LIST = {
+    {"RpqPath_runtime_limits",test_runtime_limits},
     {"RpqPath_length_bound",test_length_bound},
     {"RpqPath_count_bound",test_count_bound},
     {"RpqPath_shortest_early_stop",test_shortest_early_stop},

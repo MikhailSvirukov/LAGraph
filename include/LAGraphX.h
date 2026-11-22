@@ -886,6 +886,18 @@ typedef struct
 }
 LAGraph_RpqPath ;
 
+/** Per-call reconstruction bounds; the matrix stage is not bounded by these.
+ * Pass NULL to use max_length=60000 edges and max_count=100000 distinct answers.
+ * max_length is inclusive and may be zero; max_count must be positive.
+ * The count bound is shared by all sources and destinations in one call.
+ */
+typedef struct
+{
+    size_t max_length ;
+    size_t max_count ;
+}
+LAGraph_RpqPathLimits ;
+
 /**
  * @brief Enumerate distinct graph paths satisfying the supplied NFA.
  *
@@ -906,13 +918,14 @@ LAGraph_RpqPath ;
  *     Slots may be NULL; at least one adjacency matrix must exist.
  * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
  * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[in] limits Reconstruction bounds; NULL uses the documented defaults.
  * @param[out] msg Optional error buffer of at least LAGRAPH_MSG_LEN bytes;
  *     may be NULL and is cleared on entry.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
  *
  * Repeated vertices and edges are allowed.  Reconstruction is bounded by the
- * build-time LG_RPQ_PATH_MAX_LENGTH setting (60000 edges by default), inclusive.
- * Reconstruction stops after LG_RPQ_PATH_MAX_COUNT distinct paths have been
+ * limits->max_length setting (60000 edges when limits is NULL), inclusive.
+ * Reconstruction stops after limits->max_count distinct paths have been
  * saved (100000 by default), returning GrB_SUCCESS with the collected prefix.
  * Zero-edge paths are included when a source has an initial accepting state.
  * Result sequences follow the query's traversal direction and retain original
@@ -936,6 +949,7 @@ int LAGraph_2RpqPath_AllPaths
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 ) ;
 
@@ -965,8 +979,8 @@ int LAGraph_2RpqPath_AllPaths
  *     entry; may be NULL.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
  *
- * Reconstruction uses the same inclusive build-time LG_RPQ_PATH_MAX_LENGTH
- * bound and successful path-count truncation as AllPaths (60000 edges and
+ * Reconstruction uses the same inclusive per-call max_length
+ * bound from limits and successful path-count truncation as AllPaths (60000 edges and
  * 100000 collected paths by default).  Results retain original label
  * indices in query traversal order.  Equal graph paths are returned once.
  * Inputs remain unchanged and all query workspace is released before return.
@@ -985,6 +999,7 @@ int LAGraph_2RpqPath_AllSimple
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 ) ;
 
@@ -1015,8 +1030,8 @@ int LAGraph_2RpqPath_AllSimple
  *     entry; may be NULL.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
  *
- * Reconstruction uses the same inclusive build-time LG_RPQ_PATH_MAX_LENGTH
- * bound and successful path-count truncation as AllPaths (60000 edges and
+ * Reconstruction uses the same inclusive per-call max_length
+ * bound from limits and successful path-count truncation as AllPaths (60000 edges and
  * 100000 collected paths by default).  Results retain original label
  * indices in query traversal order.  Equal graph paths are returned once.
  * Inputs remain unchanged and all query workspace is released before return.
@@ -1035,6 +1050,7 @@ int LAGraph_2RpqPath_AllTrails
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 ) ;
 
@@ -1068,8 +1084,8 @@ int LAGraph_2RpqPath_AllTrails
  *     entry; may be NULL.
  * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
  *
- * Reconstruction uses the same inclusive build-time LG_RPQ_PATH_MAX_LENGTH
- * bound and successful path-count truncation as AllPaths (60000 edges and
+ * Reconstruction uses the same inclusive per-call max_length
+ * bound from limits and successful path-count truncation as AllPaths (60000 edges and
  * 100000 collected paths by default).  If the count cap stops traversal,
  * minima cover only the collected prefix: shorter paths may remain unseen.
  * Final filtering may return fewer than the cap, without resuming traversal.
@@ -1091,6 +1107,7 @@ int LAGraph_2RpqPath_AllShortestPaths
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 ) ;
 

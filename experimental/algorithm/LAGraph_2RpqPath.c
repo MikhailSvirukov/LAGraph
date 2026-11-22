@@ -26,24 +26,8 @@
 
 // Input correctness is the caller's responsibility.
 
-// Maximum reconstructed path length, in edges, including for all-paths queries
-// whose result could otherwise be infinite.  This does not limit the matrix
-// traversal, which terminates when P stops receiving new predecessor records.
-#ifndef LG_RPQ_PATH_MAX_LENGTH
-#define LG_RPQ_PATH_MAX_LENGTH 60000
-#endif
-#if LG_RPQ_PATH_MAX_LENGTH < 0
-#error "LG_RPQ_PATH_MAX_LENGTH must be nonnegative"
-#endif
-
-// Stop reconstruction as soon as this many distinct paths have been saved.
-// Return the collected prefix successfully, including for shortest semantics.
-#ifndef LG_RPQ_PATH_MAX_COUNT
-#define LG_RPQ_PATH_MAX_COUNT 100000
-#endif
-#if LG_RPQ_PATH_MAX_COUNT < 1
-#error "LG_RPQ_PATH_MAX_COUNT must be positive"
-#endif
+// Defaults apply when the caller supplies no per-query limits.
+static const LAGraph_RpqPathLimits LG_RpqPath_DefaultLimits = { 60000, 100000 } ;
 
 // Small temporary sets dominate RPQ workloads. Keep blocks compact while
 // retaining chained storage for larger sets; builds may override this value.
@@ -1576,6 +1560,7 @@ typedef struct
     LG_RpqPath_CachedNode **output_index ;
     size_t output_capacity ;
     bool shortest ;
+    LAGraph_RpqPathLimits limits ;
 }
 LG_RpqPath_Reconstruction ;
 
@@ -2130,11 +2115,11 @@ static int LG_RpqPath_Propagate
     if (edge->active) return (GrB_SUCCESS) ;
     edge->active = true ;
     int info = GrB_SUCCESS ;
-    while (edge->cursor < edge->source->count && work->count < LG_RPQ_PATH_MAX_COUNT)
+    while (edge->cursor < edge->source->count && work->count < work->limits.max_count)
     {
         // Cache vectors may move during recursion; immutable prefix nodes do not.
         const LG_RpqPath_Node *prefix = edge->source->paths[edge->cursor++] ;
-        if (prefix->length >= LG_RPQ_PATH_MAX_LENGTH || (work->shortest &&
+        if (prefix->length >= work->limits.max_length || (work->shortest &&
             prefix->length + 1 != edge->destination->distance)) continue ;
         bool accept = false ;
         info = join (prefix, edge, context, &accept, msg) ;
@@ -2150,7 +2135,7 @@ static int LG_RpqPath_Propagate
             if (info != GrB_SUCCESS) break ;
         }
         for (LG_RpqPath_MemoEdge *next = edge->destination->dependents ; next != NULL &&
-             work->count < LG_RPQ_PATH_MAX_COUNT ; next = next->dependent_next)
+             work->count < work->limits.max_count ; next = next->dependent_next)
         {
             info = LG_RpqPath_Propagate (work, next, join, context, msg) ;
             if (info != GrB_SUCCESS) break ;
@@ -2219,10 +2204,10 @@ static int LG_RpqPath_GenerateTargets
         count += root_count ;
     }
     if (count > 1) qsort (vertices, count, sizeof (GrB_Index), LG_RpqPath_CompareTargets) ;
-    for (GrB_Index i = 0 ; i < count && work->count < LG_RPQ_PATH_MAX_COUNT ; i++)
+    for (GrB_Index i = 0 ; i < count && work->count < work->limits.max_count ; i++)
     {
         if (i != 0 && vertices[i] == vertices[i-1]) continue ;
-        for (size_t k = 0 ; k < nqf && work->count < LG_RPQ_PATH_MAX_COUNT ; k++)
+        for (size_t k = 0 ; k < nqf && work->count < work->limits.max_count ; k++)
         {
             LG_RpqPath_MemoCell *target = NULL ;
             info = LG_RpqPath_MemoGet (work, QF[k], vertices[i], &target, msg) ;
@@ -2232,7 +2217,7 @@ static int LG_RpqPath_GenerateTargets
             if (info != GrB_SUCCESS) goto generate_cleanup ;
             work->target = target ;
             for (size_t emitted = 0 ; emitted < target->count &&
-                 work->count < LG_RPQ_PATH_MAX_COUNT ; emitted++)
+                 work->count < work->limits.max_count ; emitted++)
             {
                 info = LG_RpqPath_Publish (work, target->paths[emitted], msg) ;
                 if (info != GrB_SUCCESS) goto generate_cleanup ;
@@ -2241,7 +2226,7 @@ static int LG_RpqPath_GenerateTargets
             // old dependencies were drained by the previous target.  Further
             // source additions reach them recursively, without a global scan.
             for (LG_RpqPath_MemoEdge *edge = work->edges ; edge != previous_edges &&
-                 work->count < LG_RPQ_PATH_MAX_COUNT ; edge = edge->allocation_next)
+                 work->count < work->limits.max_count ; edge = edge->allocation_next)
             {
                 info = LG_RpqPath_Propagate (work, edge, join, context, msg) ;
                 if (info != GrB_SUCCESS) goto generate_cleanup ;
@@ -2343,12 +2328,14 @@ static int LG_RpqPath_Process
     size_t nqf,
     GrB_Index ng,
     LG_RpqPath_ReconstructFn reconstruct,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 )
 {
     *paths = NULL ;
     *path_count = 0 ;
-    LG_RpqPath_Reconstruction reconstruction = { .P = P, .roots = roots } ;
+    LG_RpqPath_Reconstruction reconstruction = { .P = P, .roots = roots,
+        .limits = limits == NULL ? LG_RpqPath_DefaultLimits : *limits } ;
     int info = reconstruct (&reconstruction, QF, nqf, ng, msg) ;
     if (info == GrB_SUCCESS)
     {
@@ -2401,6 +2388,7 @@ static int LG_RpqPath_Process
  * @param[in] G Borrowed graph decomposition of nl possibly NULL label slots.
  * @param[in] S Source vertex array; NULL allowed if ns=0.
  * @param[in] ns Number of entries in S.
+ * @param[in] limits Per-query bounds, or NULL for defaults.
  * @param[in] reconstruct Non-NULL semantics-specific reconstruction driver.
  * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared
  *     on entry.  May be NULL.
@@ -2421,12 +2409,18 @@ static int LG_RpqPath_Query
     const GrB_Index *S,
     size_t ns,
     LG_RpqPath_ReconstructFn reconstruct,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 )
 {
     LG_CLEAR_MSG ;
     *paths = NULL ;
     *path_count = 0 ;
+    if (limits != NULL && limits->max_count == 0)
+    {
+        if (msg != NULL) snprintf (msg, LAGRAPH_MSG_LEN, "max_count must be positive") ;
+        return (GrB_INVALID_VALUE) ;
+    }
     LG_RpqPath_Workspace *work = NULL ;
     GrB_Matrix P = NULL, roots = NULL ;
     LG_RpqPath_StoredOwner P_owner =
@@ -2452,7 +2446,7 @@ static int LG_RpqPath_Query
     // Stage 2: the shared reconstruction only reads P and roots.  Their
     // storage remains live until reconstruction and result filtering finish.
     info = LG_RpqPath_Process (paths, path_count, P, roots, QF, nqf,
-        work->ng, reconstruct, msg) ;
+        work->ng, reconstruct, limits, msg) ;
 
 query_cleanup:
     GrB_free (&P) ;
@@ -2480,11 +2474,12 @@ int LAGraph_2RpqPath_AllPaths
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 )
 {
     return (LG_RpqPath_Query (paths, path_count, R, nl,
-        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructAll, msg)) ;
+        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructAll, limits, msg)) ;
 }
 
 // See LAGraphX.h for the public contract and argument documentation.
@@ -2501,11 +2496,12 @@ int LAGraph_2RpqPath_AllSimple
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 )
 {
     return (LG_RpqPath_Query (paths, path_count, R, nl,
-        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructSimple, msg)) ;
+        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructSimple, limits, msg)) ;
 }
 
 // See LAGraphX.h for the public contract and argument documentation.
@@ -2522,11 +2518,12 @@ int LAGraph_2RpqPath_AllTrails
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 )
 {
     return (LG_RpqPath_Query (paths, path_count, R, nl,
-        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructTrails, msg)) ;
+        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructTrails, limits, msg)) ;
 }
 
 // See LAGraphX.h for the public contract and argument documentation.
@@ -2543,11 +2540,12 @@ int LAGraph_2RpqPath_AllShortestPaths
     LAGraph_Graph *G,
     const GrB_Index *S,
     size_t ns,
+    const LAGraph_RpqPathLimits *limits,
     char *msg
 )
 {
     return (LG_RpqPath_Query (paths, path_count, R, nl,
-        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructShortest, msg)) ;
+        QS, nqs, QF, nqf, G, S, ns, LG_RpqPath_ReconstructShortest, limits, msg)) ;
 }
 
 
