@@ -856,6 +856,280 @@ int LAGraph_RegularPathQuery    // nodes reachable from the starting by the
     char *msg                   // LAGraph output message
 );
 //****************************************************************************
+// Predecessor-based RPQ path enumeration.
+// Inputs must satisfy the documented preconditions; these functions perform
+// no input verification. The standalone benchmark supports Python --verify.
+
+/** Immutable path node.  prefix points to the preceding graph path; label
+ * identifies its edge to vertex.  A root has prefix=NULL and length=0; its
+ * label is unused.  Nodes may be shared by paths in the same result array.
+ * All vertices and labels are zero-based. */
+typedef struct LAGraph_RpqPathNode
+{
+    const struct LAGraph_RpqPathNode *prefix ;
+    GrB_Index vertex ;
+    size_t label ;
+    size_t length ;
+}
+LAGraph_RpqPathNode ;
+
+/** One result path, read from tail back through prefix links.  All nodes are
+ * owned collectively by the returned array and remain valid until that whole
+ * array is released with LAGraph_2RpqPath_FreePaths.  Do not free nodes or
+ * individual descriptors separately, or pass an interior array pointer. */
+typedef struct
+{
+    size_t length ;
+    const LAGraph_RpqPathNode *tail ;
+}
+LAGraph_RpqPath ;
+
+/** Per-call reconstruction bounds; the matrix stage is not bounded by these.
+ * Pass NULL to use max_length=60000 edges and max_count=100000 distinct answers.
+ * max_length is inclusive and may be zero; max_count must be positive.
+ * The count bound is shared by all sources and destinations in one call.
+ */
+typedef struct
+{
+    size_t max_length ;
+    size_t max_count ;
+}
+LAGraph_RpqPathLimits ;
+
+/**
+ * @brief Enumerate distinct graph paths satisfying the supplied NFA.
+ *
+ * @param[out] paths Non-NULL address receiving an owned array of paths.
+ *     Initially cleared to NULL; must not hold an unreleased array on entry.
+ *     Release successful results with LAGraph_2RpqPath_FreePaths.
+ * @param[out] path_count Non-NULL address receiving the array length.  Zero
+ *     with *paths=NULL denotes an empty result or an error; no partial result
+ *     is returned on error.
+ * @param[in] R NFA decomposition: nl borrowed graph handles indexed by label.
+ *     Slots may be NULL; at least one adjacency matrix must exist.
+ * @param[in] nl Positive number of label slots shared by R and G.
+ * @param[in] QS Array of nqs initial NFA states; NULL allowed when nqs=0.
+ * @param[in] nqs Number of initial-state entries; duplicates are allowed.
+ * @param[in] QF Array of nqf accepting NFA states; NULL allowed when nqf=0.
+ * @param[in] nqf Number of accepting-state entries; duplicates are allowed.
+ * @param[in] G Graph decomposition: nl borrowed graph handles indexed by label.
+ *     Slots may be NULL; at least one adjacency matrix must exist.
+ * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
+ * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[in] limits Reconstruction bounds; NULL uses the documented defaults.
+ * @param[out] msg Optional error buffer of at least LAGRAPH_MSG_LEN bytes;
+ *     may be NULL and is cleared on entry.
+ * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
+ *
+ * Repeated vertices and edges are allowed.  Reconstruction is bounded by the
+ * limits->max_length setting (60000 edges when limits is NULL), inclusive.
+ * Reconstruction stops after limits->max_count distinct paths have been
+ * saved (100000 by default), returning GrB_SUCCESS with the collected prefix.
+ * Zero-edge paths are included when a source has an initial accepting state.
+ * Result sequences follow the query's traversal direction and retain original
+ * label indices.  Equal graph paths from different NFA runs are emitted once.
+ * The caller prepares matrix directions, state sets and sources before the
+ * call, and adapts result order when needed.  Graph edges are read as G_a[u,v]
+ * and NFA transitions as R_a[q,p].  Multiplication uses GraphBLAS SAXPY.
+ * Input graphs are not modified and no query storage is retained on return.
+ */
+LAGRAPHX_PUBLIC
+int LAGraph_2RpqPath_AllPaths
+(
+    LAGraph_RpqPath **paths,
+    size_t *path_count,
+    LAGraph_Graph *R,
+    size_t nl,
+    const GrB_Index *QS,
+    size_t nqs,
+    const GrB_Index *QF,
+    size_t nqf,
+    LAGraph_Graph *G,
+    const GrB_Index *S,
+    size_t ns,
+    const LAGraph_RpqPathLimits *limits,
+    char *msg
+) ;
+
+/**
+ * @brief Enumerate accepted graph paths without repeated vertices.
+ *
+ * A vertex may occur only once, including the source and endpoint; closed
+ * nonempty paths and self-loops are excluded.  Zero-edge paths are allowed.
+ *
+ * @param[out] paths Non-NULL address receiving an owned array, initially cleared
+ *     to NULL.  Must not hold an unreleased result on entry.  Free successful
+ *     results with LAGraph_2RpqPath_FreePaths.
+ * @param[out] path_count Non-NULL address receiving the number of paths, or zero
+ *     on error/empty result.  No partial result is returned on error.
+ * @param[in] R Borrowed NFA decomposition with nl possibly NULL label slots.
+ *     At least one adjacency matrix must exist.
+ * @param[in] nl Positive shared label-slot count for G and R.
+ * @param[in] QS Array of nqs initial NFA states; NULL allowed when nqs=0.
+ * @param[in] nqs Number of initial-state entries; duplicates are allowed.
+ * @param[in] QF Array of nqf accepting NFA states; NULL allowed when nqf=0.
+ * @param[in] nqf Number of accepting-state entries; duplicates are allowed.
+ * @param[in] G Borrowed graph decomposition with nl possibly NULL label slots.
+ *     At least one adjacency matrix must exist.
+ * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
+ * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared on
+ *     entry; may be NULL.
+ * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
+ *
+ * Reconstruction uses the same inclusive per-call max_length
+ * bound from limits and successful path-count truncation as AllPaths (60000 edges and
+ * 100000 collected paths by default).  Results retain original label
+ * indices in query traversal order.  Equal graph paths are returned once.
+ * Inputs remain unchanged and all query workspace is released before return.
+ */
+LAGRAPHX_PUBLIC
+int LAGraph_2RpqPath_AllSimple
+(
+    LAGraph_RpqPath **paths,
+    size_t *path_count,
+    LAGraph_Graph *R,
+    size_t nl,
+    const GrB_Index *QS,
+    size_t nqs,
+    const GrB_Index *QF,
+    size_t nqf,
+    LAGraph_Graph *G,
+    const GrB_Index *S,
+    size_t ns,
+    const LAGraph_RpqPathLimits *limits,
+    char *msg
+) ;
+
+/**
+ * @brief Enumerate accepted graph paths without repeated directed labeled edges.
+ *
+ * An edge is identified by (source vertex, label index, destination vertex).
+ * Vertices may repeat.  Opposite directions or different labels identify
+ * different edges.  A self-loop may be used once.  Zero-edge paths are allowed.
+ *
+ * @param[out] paths Non-NULL address receiving an owned array, initially cleared
+ *     to NULL.  Must not hold an unreleased result on entry.  Free successful
+ *     results with LAGraph_2RpqPath_FreePaths.
+ * @param[out] path_count Non-NULL address receiving the number of paths, or zero
+ *     on error/empty result.  No partial result is returned on error.
+ * @param[in] R Borrowed NFA decomposition with nl possibly NULL label slots.
+ *     At least one adjacency matrix must exist.
+ * @param[in] nl Positive shared label-slot count for G and R.
+ * @param[in] QS Array of nqs initial NFA states; NULL allowed when nqs=0.
+ * @param[in] nqs Number of initial-state entries; duplicates are allowed.
+ * @param[in] QF Array of nqf accepting NFA states; NULL allowed when nqf=0.
+ * @param[in] nqf Number of accepting-state entries; duplicates are allowed.
+ * @param[in] G Borrowed graph decomposition with nl possibly NULL label slots.
+ *     At least one adjacency matrix must exist.
+ * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
+ * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared on
+ *     entry; may be NULL.
+ * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
+ *
+ * Reconstruction uses the same inclusive per-call max_length
+ * bound from limits and successful path-count truncation as AllPaths (60000 edges and
+ * 100000 collected paths by default).  Results retain original label
+ * indices in query traversal order.  Equal graph paths are returned once.
+ * Inputs remain unchanged and all query workspace is released before return.
+ */
+LAGRAPHX_PUBLIC
+int LAGraph_2RpqPath_AllTrails
+(
+    LAGraph_RpqPath **paths,
+    size_t *path_count,
+    LAGraph_Graph *R,
+    size_t nl,
+    const GrB_Index *QS,
+    size_t nqs,
+    const GrB_Index *QF,
+    size_t nqf,
+    LAGraph_Graph *G,
+    const GrB_Index *S,
+    size_t ns,
+    const LAGraph_RpqPathLimits *limits,
+    char *msg
+) ;
+
+/**
+ * @brief Enumerate all shortest accepted paths to each graph endpoint.
+ *
+ * Lengths count graph edges.  Minimize separately for each destination over
+ * all sources S, initial states QS and accepting states QF, retaining every
+ * distinct tied graph path.  Only paths accepted by the NFA participate in
+ * this minimum.  Repeated graph vertices and edges are allowed when required
+ * by the language.  An accepted zero-edge path dominates longer paths to its
+ * destination.
+ *
+ * @param[out] paths Non-NULL address receiving an owned array, initially cleared
+ *     to NULL.  Must not hold an unreleased result on entry.  Free successful
+ *     results with LAGraph_2RpqPath_FreePaths.
+ * @param[out] path_count Non-NULL address receiving the number of paths, or zero
+ *     on error/empty result.  No partial result is returned on error.
+ * @param[in] R Borrowed NFA decomposition with nl possibly NULL label slots.
+ *     At least one adjacency matrix must exist.
+ * @param[in] nl Positive shared label-slot count for G and R.
+ * @param[in] QS Array of nqs initial NFA states; NULL allowed when nqs=0.
+ * @param[in] nqs Number of initial-state entries; duplicates are allowed.
+ * @param[in] QF Array of nqf accepting NFA states; NULL allowed when nqf=0.
+ * @param[in] nqf Number of accepting-state entries; duplicates are allowed.
+ * @param[in] G Borrowed graph decomposition with nl possibly NULL label slots.
+ *     At least one adjacency matrix must exist.
+ * @param[in] S Array of ns source vertices; NULL allowed when ns=0.
+ * @param[in] ns Number of source entries; duplicates are allowed.
+ * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared on
+ *     entry; may be NULL.
+ * @return GrB_SUCCESS, or an input, allocation or GraphBLAS error code.
+ *
+ * Reconstruction uses the same inclusive per-call max_length
+ * bound from limits and successful path-count truncation as AllPaths (60000 edges and
+ * 100000 collected paths by default).  If the count cap stops traversal,
+ * minima cover only the collected prefix: shorter paths may remain unseen.
+ * Final filtering may return fewer than the cap, without resuming traversal.
+ * Results retain original label
+ * indices in query traversal order.  Equal graph paths are returned once.
+ * Inputs remain unchanged and all query workspace is released before return.
+ */
+LAGRAPHX_PUBLIC
+int LAGraph_2RpqPath_AllShortestPaths
+(
+    LAGraph_RpqPath **paths,
+    size_t *path_count,
+    LAGraph_Graph *R,
+    size_t nl,
+    const GrB_Index *QS,
+    size_t nqs,
+    const GrB_Index *QF,
+    size_t nqf,
+    LAGraph_Graph *G,
+    const GrB_Index *S,
+    size_t ns,
+    const LAGraph_RpqPathLimits *limits,
+    char *msg
+) ;
+
+
+/**
+ * @brief Release an array returned by any LAGraph_2RpqPath query function.
+ * @param[in,out] paths Address of the owned array.  All shared node blocks and
+ *     the array are freed, and *paths becomes NULL.  A NULL address or an
+ *     already NULL array is accepted.
+ * @param[in] path_count Returned path count, retained for API compatibility.
+ *     The whole allocation is released; the count variable is not modified.
+ * @param[out] msg Optional buffer of at least LAGRAPH_MSG_LEN bytes, cleared
+ *     on entry; may be NULL.
+ * @return GrB_SUCCESS.
+ */
+LAGRAPHX_PUBLIC
+int LAGraph_2RpqPath_FreePaths
+(
+    LAGraph_RpqPath **paths,
+    size_t path_count,
+    char *msg
+) ;
+
+//****************************************************************************
 LAGRAPHX_PUBLIC
 int LAGraph_VertexCentrality_Triangle       // vertex triangle-centrality
 (
