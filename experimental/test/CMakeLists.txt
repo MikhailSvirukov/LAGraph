@@ -123,7 +123,7 @@ foreach( testsourcefile ${TEST_SOURCES} )
     endif ( )
 endforeach( testsourcefile ${TEST_SOURCES} )
 
-# The cyclic RPQ cases must terminate when P reaches a fixed point, even
+# The cyclic RPQ cases must terminate after all configurations are expanded, even
 # though reconstruction can enumerate repeated vertices and edges.
 set_tests_properties ( LAGraphX_2RpqPath PROPERTIES TIMEOUT 60 )
 

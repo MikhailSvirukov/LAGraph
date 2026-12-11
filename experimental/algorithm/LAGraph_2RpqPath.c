@@ -3,17 +3,17 @@
 //------------------------------------------------------------------------------
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// Query lifecycle: initialize metadata, build P, reconstruct paths, clean up.
-// The matrix stage uses a Boolean frontier M.  For each label a:
+// Query lifecycle: initialize metadata, collect C matrices, reconstruct, clean up.
+// Each frontier configuration is expanded once. For each matching label a:
 //
 //   H[p,j] = { q : N_a[q,p] && M[q,j] },
 //   C[p,i] = { (q,j,a) : q belongs to H[p,j] && G_a[j,i] }.
 //
-// Each iteration builds C, computes the new frontier against OLD P, then
-// merges C into P and releases temporary storage.  New predecessor records
-// reactivate cells; alternative predecessors and cycles remain in P.
-// Reconstruction reads the completed P and applies the selected semantics.
-// Query owns roots/workspace; Traverse owns its matrices and operator handles.
+// The next frontier is pattern(C) minus Boolean Seen; no predecessor lists are
+// compared across iterations. All final C blocks are retained, including the
+// last iteration's cycle-closing transitions. Reconstruction loads a destination
+// from every saved matrix and deduplicates full triples before creating edges.
+// Returned path nodes do not reference candidate matrices or scratch storage.
 // Optimizations, including minor ones, require the user's prior approval.
 
 // The input helpers own no memory; workspace cleanup is enabled before Init.
@@ -33,7 +33,7 @@ static const LAGraph_RpqPathLimits LG_RpqPath_DefaultLimits = { 60000, 100000 } 
 // Predecessor records and first-product state sets (H)
 //------------------------------------------------------------------------------
 
-// One incoming product-graph edge.  Its destination is given by the P/C cell
+// One incoming product-graph edge. Its destination is given by the C cell
 // indices; these fields identify the predecessor configuration and edge label.
 typedef struct
 {
@@ -156,13 +156,12 @@ static void LG_RpqPath_CollectState
 // Shared predecessor values: one sorted C block or an immutable P delta chain
 //------------------------------------------------------------------------------
 
-// records/previous are immutable after publication. allocation_next is a
+// Records are immutable after publication. allocation_next is a
 // separate ownership list, including intermediate results discarded by GraphBLAS.
 // capacity records the actual allocation, which may exceed count after a union.
 typedef struct LG_RpqPath_Block
 {
     size_t count, capacity ;
-    const struct LG_RpqPath_Block *previous ;
     struct LG_RpqPath_Block *allocation_next ;
     bool retained ;                 // changed only after all callbacks finish
     LG_RpqPath_Predecessor records [] ;
@@ -176,18 +175,14 @@ typedef struct LG_RpqPath_BlockPool
 }
 LG_RpqPath_BlockPool ;
 
-typedef LG_RpqPath_BlockPool LG_RpqPath_StoredOwner ;
-
-// Both matrices use this single registered GraphBLAS type. C owns one globally
-// sorted block; P owns a chain of individually sorted, disjoint delta blocks.
-// The borrowed pool is used only by C's reduction callbacks during traversal.
-// Reconstruction reads head/count only and never dereferences that context.
+// Every candidate cell owns one immutable sorted variable-size block. There
+// is no cumulative P chain, total-chain count, or predecessor Bloom filter.
+// pool is borrowed only by traversal callbacks. Reconstruction reads head and
+// never dereferences a pool pointer retained in a materialized matrix value.
 typedef struct
 {
     LG_RpqPath_BlockPool *pool ;
     LG_RpqPath_Block *head ;
-    size_t count ;                   // total records, including previous blocks
-    uint64_t bloom [2] ;             // covers the complete value, also in C
 }
 LG_RpqPath_PredecessorSet ;
 
@@ -196,21 +191,6 @@ static uint64_t LG_RpqPath_Hash (uint64_t x)
     x = (x ^ (x >> 30)) * UINT64_C (0xbf58476d1ce4e5b9) ;
     x = (x ^ (x >> 27)) * UINT64_C (0x94d049bb133111eb) ;
     return (x ^ (x >> 31)) ;
-}
-
-static void LG_RpqPath_BloomBits
-(
-    const LG_RpqPath_Predecessor *record, uint64_t bits [2]
-)
-{
-    uint64_t h = LG_RpqPath_Hash (record->state +
-        UINT64_C (0x9e3779b97f4a7c15)) ;
-    h = LG_RpqPath_Hash (h ^ record->vertex) ;
-    h = LG_RpqPath_Hash (h ^ (uint64_t) record->label) ;
-    bits[0] = (UINT64_C (1) << (h & 63)) |
-              (UINT64_C (1) << ((h >> 6) & 63)) ;
-    bits[1] = (UINT64_C (1) << ((h >> 12) & 63)) |
-              (UINT64_C (1) << ((h >> 18) & 63)) ;
 }
 
 // Register before publishing the pointer. Concurrent callbacks only prepend;
@@ -230,7 +210,7 @@ static int LG_RpqPath_BlockAllocate
     int info = LAGraph_Malloc ((void **) &block, 1, bytes, msg) ;
     if (info != GrB_SUCCESS) return (info) ;
     block->count = 0 ; block->capacity = capacity ;
-    block->previous = NULL ; block->retained = false ;
+    block->retained = false ;
     LG_RpqPath_Block *head = atomic_load (&pool->allocations) ;
     do { block->allocation_next = head ; }
     while (!atomic_compare_exchange_weak (&pool->allocations, &head, block)) ;
@@ -291,20 +271,22 @@ static void LG_RpqPath_UnionPredecessors (void *z, const void *x, const void *y)
     LG_RpqPath_PredecessorSet left = *(const LG_RpqPath_PredecessorSet *) x ;
     LG_RpqPath_PredecessorSet right = *(const LG_RpqPath_PredecessorSet *) y ;
     LG_RpqPath_PredecessorSet result = { .pool = left.pool } ;
-    if (left.count > SIZE_MAX - right.count)
+    size_t left_count = left.head == NULL ? 0 : left.head->count ;
+    size_t right_count = right.head == NULL ? 0 : right.head->count ;
+    if (left_count > SIZE_MAX - right_count)
         atomic_store (&result.pool->error, GrB_OUT_OF_MEMORY) ;
-    else if (left.count + right.count != 0)
+    else if (left_count + right_count != 0)
     {
         LG_RpqPath_Block *block = LG_RpqPath_PoolAcquire (
-            result.pool, left.count + right.count) ;
+            result.pool, left_count + right_count) ;
         if (block != NULL)
         {
             size_t i = 0, j = 0 ;
-            while (i < left.count || j < right.count)
+            while (i < left_count || j < right_count)
             {
                 const LG_RpqPath_Predecessor *record ;
-                if (i == left.count) record = &right.head->records[j++] ;
-                else if (j == right.count) record = &left.head->records[i++] ;
+                if (i == left_count) record = &right.head->records[j++] ;
+                else if (j == right_count) record = &left.head->records[i++] ;
                 else
                 {
                     int order = LG_RpqPath_ComparePredecessors (
@@ -316,9 +298,7 @@ static void LG_RpqPath_UnionPredecessors (void *z, const void *x, const void *y)
                 }
                 block->records[block->count++] = *record ;
             }
-            result.head = block ; result.count = block->count ;
-            result.bloom[0] = left.bloom[0] | right.bloom[0] ;
-            result.bloom[1] = left.bloom[1] | right.bloom[1] ;
+            result.head = block ;
         }
     }
     *(LG_RpqPath_PredecessorSet *) z = result ;
@@ -333,7 +313,7 @@ LG_RpqPath_PredecessorContext ;
 
 // H already contains increasing states. The output count is known before
 // allocation, and all records share jx/label, so one exact-sized sorted block
-// suffices. Bloom is valid before C can be copied into a future P value.
+// suffices; the completed matrix keeps its final blocks until reconstruction.
 static void LG_RpqPath_CollectPredecessors
 (
     void *z, const void *x, GrB_Index ix, GrB_Index jx,
@@ -356,31 +336,21 @@ static void LG_RpqPath_CollectPredecessors
                     { .state = states->states[k], .vertex = jx,
                       .label = context->label } ;
                 block->records[k] = record ;
-                uint64_t bits [2] ;
-                LG_RpqPath_BloomBits (&record, bits) ;
-                result.bloom[0] |= bits[0] ; result.bloom[1] |= bits[1] ;
             }
             block->count = states->count ;
-            result.head = block ; result.count = block->count ;
+            result.head = block ;
         }
     }
     *(LG_RpqPath_PredecessorSet *) z = result ;
 }
 
-typedef struct
-{
-    LG_RpqPath_StoredOwner *owner ;
-}
-LG_RpqPath_StoredContext ;
-
-// JIT kernels only copy handles. Register exactly this typedef once for both
-// C and P; equal C layouts registered as separate UDTs are not interchangeable.
+// JIT kernels copy this exact two-pointer handle; block ownership is external.
 #define LG_RPQ_PREDECESSOR_TYPE_DEFN \
     "#include <stddef.h>\n#include <stdint.h>\n" \
     "#ifndef LG_RPQ_PREDECESSOR_TYPE_DEFINED\n" \
     "#define LG_RPQ_PREDECESSOR_TYPE_DEFINED\n" \
     "typedef struct { struct LG_RpqPath_BlockPool *pool; " \
-    "struct LG_RpqPath_Block *head; size_t count; uint64_t bloom[2]; " \
+    "struct LG_RpqPath_Block *head; " \
     "} LG_RpqPath_PredecessorSet;\n#endif\n"
 #define LG_RPQ_PREDECESSOR_CONTEXT_DEFN \
     "#include <stddef.h>\n" \
@@ -388,124 +358,100 @@ LG_RpqPath_StoredContext ;
     "#define LG_RPQ_PREDECESSOR_CONTEXT_DEFINED\n" \
     "typedef struct { struct LG_RpqPath_BlockPool *pool; size_t label; " \
     "} LG_RpqPath_PredecessorContext;\n#endif\n"
-#define LG_RPQ_STORED_CONTEXT_DEFN \
-    "#ifndef LG_RPQ_STORED_CONTEXT_DEFINED\n" \
-    "#define LG_RPQ_STORED_CONTEXT_DEFINED\n" \
-    "typedef struct { struct LG_RpqPath_BlockPool *owner; " \
-    "} LG_RpqPath_StoredContext;\n#endif\n"
+// One traversal produces a collection of immutable candidate matrices. The
+// Seen matrix contains all reachable configurations, including roots; it is
+// retained for sparse accepting-target selection during reconstruction.
+typedef struct
+{
+    GrB_Matrix *matrices ;
+    size_t count, capacity ;
+    GrB_Matrix seen ;
+    LG_RpqPath_Block *allocations ;
+}
+LG_RpqPath_MatrixList ;
 
-static int LG_RpqPath_StoredAllocate
+static void LG_RpqPath_MatrixListFree (LG_RpqPath_MatrixList *list)
+{
+    for (size_t k = 0 ; k < list->count ; k++) GrB_free (&list->matrices[k]) ;
+    LAGraph_Free ((void **) &list->matrices, NULL) ;
+    GrB_free (&list->seen) ;
+    // All stored matrices were materialized before publication. Destroy their
+    // handles before freeing blocks; no returned path points into these blocks.
+    LG_RpqPath_Block *block = list->allocations ;
+    while (block != NULL)
+    {
+        LG_RpqPath_Block *next = block->allocation_next ;
+        LAGraph_Free ((void **) &block, NULL) ;
+        block = next ;
+    }
+    *list = (LG_RpqPath_MatrixList) { 0 } ;
+}
+
+// Called after C and all callbacks using its pool have materialized. Keep only
+// final blocks reachable from C, not intermediate reduction/product results.
+// Each allocation is owned by exactly one list, even if an iso matrix copies
+// the same handle into several cells. No record arrays are copied or merged.
+static int LG_RpqPath_MatrixListAppend
 (
-    LG_RpqPath_StoredOwner *owner, size_t capacity,
-    LG_RpqPath_Block **result, char *msg
+    LG_RpqPath_MatrixList *list, GrB_Matrix *C,
+    LG_RpqPath_BlockPool *pool, char *msg
 )
 {
-    int info = LG_RpqPath_BlockAllocate (owner, capacity, result, msg) ;
-    if (info == GrB_SUCCESS) (*result)->count = capacity ;
-    return (info) ;
-}
-
-static void LG_RpqPath_StoredRelease (LG_RpqPath_StoredOwner *owner)
-{
-    LG_RpqPath_PoolReset (owner) ;
-}
-
-// Bloom is only a negative test. Positive results always require exact lookup.
-static bool LG_RpqPath_StoredContains
-(
-    const LG_RpqPath_PredecessorSet *stored,
-    const LG_RpqPath_Predecessor *record
-)
-{
-    uint64_t bits [2] ;
-    LG_RpqPath_BloomBits (record, bits) ;
-    if ((stored->bloom[0] & bits[0]) != bits[0] ||
-        (stored->bloom[1] & bits[1]) != bits[1]) return (false) ;
-    for (const LG_RpqPath_Block *block = stored->head ;
-         block != NULL ; block = block->previous)
+    GrB_Index nvals = 0 ;
+    int info = GrB_Matrix_nvals (&nvals, *C) ;
+    if (info != GrB_SUCCESS || nvals == 0) return (info) ;
+    if (list->count == list->capacity)
     {
-        size_t low = 0, high = block->count ;
-        while (low < high)
-        {
-            size_t mid = low + (high - low) / 2 ;
-            int order = LG_RpqPath_ComparePredecessors (record, &block->records[mid]) ;
-            if (order == 0) return (true) ;
-            if (order < 0) high = mid ; else low = mid + 1 ;
-        }
+        if (list->capacity > SIZE_MAX / 2 / sizeof (*list->matrices))
+            return (GrB_OUT_OF_MEMORY) ;
+        size_t capacity = list->capacity == 0 ? 8 : 2 * list->capacity ;
+        info = LAGraph_Realloc ((void **) &list->matrices, capacity,
+            list->capacity, sizeof (*list->matrices), msg) ;
+        if (info != GrB_SUCCESS) return (info) ;
+        list->capacity = capacity ;
     }
-    return (false) ;
-}
-
-static void LG_RpqPath_HasNewPredecessors (void *z, const void *x, const void *y)
-{
-    const LG_RpqPath_PredecessorSet *temporary = x, *stored = y ;
-    for (size_t k = 0 ; k < temporary->count ; k++)
-    {
-        if (!LG_RpqPath_StoredContains (stored, &temporary->head->records[k]))
-        { *(bool *) z = true ; return ; }
-    }
-    *(bool *) z = false ;
-}
-
-// Preserve the original fixed-point traversal: even a C-only value is copied
-// into query-owned memory by eWiseUnion. Adoption is a separate eWiseAdd change.
-static int LG_RpqPath_MergeStoredSet
-(
-    const LG_RpqPath_PredecessorSet *stored,
-    const LG_RpqPath_PredecessorSet *temporary,
-    LG_RpqPath_StoredOwner *owner, LG_RpqPath_PredecessorSet *result, char *msg
-)
-{
-    *result = *stored ;
-    size_t added = 0 ;
-    for (size_t k = 0 ; k < temporary->count ; k++)
-    {
-        if (LG_RpqPath_StoredContains (stored, &temporary->head->records[k])) continue ;
-        if (added == SIZE_MAX - stored->count) return (GrB_OUT_OF_MEMORY) ;
-        added++ ;
-    }
-    if (added == 0) return (GrB_SUCCESS) ;
-    LG_RpqPath_Block *delta = NULL ;
-    int info = LG_RpqPath_StoredAllocate (owner, added, &delta, msg) ;
+    GxB_Iterator iterator = NULL ;
+    info = GxB_Iterator_new (&iterator) ;
     if (info != GrB_SUCCESS) return (info) ;
-    delta->previous = stored->head ;
-    size_t used = 0 ;
-    for (size_t k = 0 ; k < temporary->count ; k++)
+    info = GxB_Matrix_Iterator_attach (iterator, *C, NULL) ;
+    if (info == GrB_SUCCESS)
     {
-        const LG_RpqPath_Predecessor *record = &temporary->head->records[k] ;
-        if (LG_RpqPath_StoredContains (stored, record)) continue ;
-        delta->records[used++] = *record ;
+        info = GxB_Matrix_Iterator_seek (iterator, 0) ;
+        while (info == GrB_SUCCESS)
+        {
+            LG_RpqPath_PredecessorSet value ;
+            GxB_Iterator_get_UDT (iterator, &value) ;
+            if (value.head != NULL) value.head->retained = true ;
+            info = GxB_Matrix_Iterator_next (iterator) ;
+        }
+        if (info == GxB_EXHAUSTED) info = GrB_SUCCESS ;
     }
-    result->pool = NULL ;
-    result->count += added ; result->head = delta ;
-    result->bloom[0] |= temporary->bloom[0] ;
-    result->bloom[1] |= temporary->bloom[1] ;
+    GrB_free (&iterator) ;
+    if (info != GrB_SUCCESS) return (info) ;
+
+    LG_RpqPath_Block *block = atomic_exchange (&pool->allocations, NULL) ;
+    while (block != NULL)
+    {
+        LG_RpqPath_Block *next = block->allocation_next ;
+        if (block->retained)
+        {
+            block->allocation_next = list->allocations ;
+            list->allocations = block ;
+        }
+        else LAGraph_Free ((void **) &block, NULL) ;
+        block = next ;
+    }
+    list->matrices[list->count++] = *C ;
+    *C = NULL ;
     return (GrB_SUCCESS) ;
 }
 
-static void LG_RpqPath_MergePredecessors
-(
-    void *z, const void *x, GrB_Index ix, GrB_Index jx,
-    const void *y, GrB_Index iy, GrB_Index jy, const void *theta
-)
+// A structural candidate position denotes a reachable configuration. No
+// predecessor membership tests or list scans are required to build the frontier.
+static void LG_RpqPath_SetTrue (void *z, const void *x)
 {
-    (void) ix ; (void) jx ; (void) iy ; (void) jy ;
-    LG_RpqPath_PredecessorSet temporary = *(const LG_RpqPath_PredecessorSet *) x ;
-    LG_RpqPath_PredecessorSet stored = *(const LG_RpqPath_PredecessorSet *) y ;
-    const LG_RpqPath_StoredContext *context = theta ;
-    LG_RpqPath_PredecessorSet result = { 0 } ;
-    if (atomic_load (&context->owner->error) == GrB_SUCCESS)
-    {
-        int info = LG_RpqPath_MergeStoredSet (&stored, &temporary,
-            context->owner, &result, NULL) ;
-        if (info != GrB_SUCCESS)
-        {
-            int expected = GrB_SUCCESS ;
-            atomic_compare_exchange_strong (&context->owner->error, &expected, info) ;
-            result = (LG_RpqPath_PredecessorSet) { 0 } ;
-        }
-    }
-    *(LG_RpqPath_PredecessorSet *) z = result ;
+    (void) x ;
+    *(bool *) z = true ;
 }
 
 //------------------------------------------------------------------------------
@@ -524,7 +470,7 @@ typedef struct
     GrB_Matrix *N ;                  // prepared NFA decomposition
 
     GrB_Type state_set_type ;        // H value: header and room for nr states
-    GrB_Type predecessor_set_type ;  // shared C/P handle, one registered UDT
+    GrB_Type predecessor_set_type ;  // C handle: one immutable block per cell
 
     // Traversal matrices are local to Traverse, never stored in this context.
 }
@@ -681,11 +627,7 @@ typedef struct
     GxB_IndexBinaryOp collect_predecessors ;
     GrB_Type predecessor_context_type ;
     GrB_Descriptor predecessor_product ;
-    GrB_BinaryOp has_new_predecessors ;
-    GrB_Scalar empty_temporary ;
-    GrB_Scalar empty_stored ;
-    GxB_IndexBinaryOp merge_predecessors ;
-    GrB_Type stored_context_type ;
+    GrB_UnaryOp frontier_true ;
 }
 LG_RpqPath_Operators ;
 
@@ -708,11 +650,7 @@ LG_RpqPath_LabelOperators ;
 static void LG_RpqPath_FreeOperators (LG_RpqPath_Operators *ops)
 {
     // Queued operations and temporary bindings no longer use these handles.
-    GrB_free (&ops->has_new_predecessors) ;
-    GrB_free (&ops->merge_predecessors) ;
-    GrB_free (&ops->stored_context_type) ;
-    GrB_free (&ops->empty_temporary) ;
-    GrB_free (&ops->empty_stored) ;
+    GrB_free (&ops->frontier_true) ;
     GrB_free (&ops->predecessor_product) ;
     GrB_free (&ops->collect_predecessors) ;
     GrB_free (&ops->predecessor_union_monoid) ;
@@ -836,51 +774,6 @@ static int LG_RpqPath_CreatePredecessorOperators
 }
 
 /**
- * @brief Create the shared-type operators and empty scalars for P and the new frontier.
- * @param[in,out] ops Non-NULL bundle with zero accumulation handles.  Partial
- *     setup remains registered here for FreeOperators on failure.
- * @param[in] work Borrowed shared predecessor value type from Init.
- * @param[in] pool Non-NULL arena borrowed by the empty temporary-set scalar.
- * @return GrB_SUCCESS or a GraphBLAS error.  The stored-set merger is bound to
- *     the persistent block owner separately, before traversal starts.
- */
-static int LG_RpqPath_CreateAccumulationOperators
-(
-    LG_RpqPath_Operators *ops,
-    const LG_RpqPath_Workspace *work,
-    LG_RpqPath_BlockPool *pool
-)
-{
-    int info = GrB_SUCCESS ;
-    LG_RpqPath_PredecessorSet empty_predecessor_set =
-        { .pool = pool, .head = NULL } ;
-    info = GrB_BinaryOp_new (&ops->has_new_predecessors,
-        LG_RpqPath_HasNewPredecessors, GrB_BOOL,
-        work->predecessor_set_type, work->predecessor_set_type) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    info = GxB_Type_new (&ops->stored_context_type,
-        sizeof (LG_RpqPath_StoredContext), "LG_RpqPath_StoredContext",
-        LG_RPQ_STORED_CONTEXT_DEFN) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    info = GxB_IndexBinaryOp_new (&ops->merge_predecessors,
-        LG_RpqPath_MergePredecessors, work->predecessor_set_type,
-        work->predecessor_set_type, work->predecessor_set_type, ops->stored_context_type,
-        "LG_RpqPath_MergePredecessors", NULL) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    info = GrB_Scalar_new (&ops->empty_temporary, work->predecessor_set_type) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    info = GrB_Scalar_setElement_UDT (ops->empty_temporary, &empty_predecessor_set) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    info = GrB_Scalar_new (&ops->empty_stored, work->predecessor_set_type) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    LG_RpqPath_PredecessorSet empty_stored_set = { .count = 0, .head = NULL } ;
-    info = GrB_Scalar_setElement_UDT (ops->empty_stored, &empty_stored_set) ;
-    if (info != GrB_SUCCESS) return (info) ;
-
-    return (GrB_SUCCESS) ;
-}
-
-/**
  * @brief Bind the current pool/label and create the second-product semiring.
  * @param[out] semiring Non-NULL address of a NULL handle receiving the semiring.
  * @param[out] multiply Non-NULL address of a NULL handle receiving its operator.
@@ -914,96 +807,49 @@ static int LG_RpqPath_CreatePredecessorSemiring
         *multiply)) ;
 }
 
-/**
- * @brief Bind the P-merging operator to its persistent query block owner.
- * @param[out] merge Non-NULL address of a NULL handle receiving the operator.
- * @param[out] scalar Non-NULL address of a NULL handle receiving its bound scalar.
- * @param[in] ops Borrowed initialized accumulation operators and context type.
- * @param[in] owner Non-NULL initialized owner, alive throughout traversal.
- *     Its blocks survive all iterations and are transferred for reconstruction.
- * @return GrB_SUCCESS or a GraphBLAS error.  Created handles, including partial
- *     setup on failure, belong to the caller and are freed in traversal cleanup.
- */
-static int LG_RpqPath_CreateStoredMerge
-(
-    GrB_BinaryOp *merge,
-    GrB_Scalar *scalar,
-    const LG_RpqPath_Operators *ops,
-    LG_RpqPath_StoredOwner *owner
-)
-{
-    LG_RpqPath_StoredContext context = { .owner = owner } ;
-    int info = GrB_Scalar_new (scalar, ops->stored_context_type) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    info = GrB_Scalar_setElement_UDT (*scalar, &context) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    return (GxB_BinaryOp_new_IndexOp (merge, ops->merge_predecessors, *scalar)) ;
-}
-
 //------------------------------------------------------------------------------
 // Stage 1: matrix traversal
 //------------------------------------------------------------------------------
 
 /**
- * @brief Build P to a fixed point without reconstructing paths.
- * @param[out] P_handle Receives owned materialized P, or NULL on error.
- * @param[in,out] P_owner Initialized empty owner receiving P's record buffers.
- *     After all readers finish, free P, then StoredRelease(P_owner).
+ * @brief Expand each reachable configuration once and retain every C matrix.
+ * @param[out] list Initially empty owner receiving materialized candidate
+ *     matrices, Seen and their final record blocks; empty again on failure.
  * @param[in] work Borrowed metadata/types, alive through reconstruction.
- * @param[in] roots Borrowed immutable Boolean QS x S relation (nr x ng).
- * @param[out] msg Optional LAGRAPH_MSG_LEN buffer, cleared on entry.
- * @return GrB_SUCCESS or allocation/GraphBLAS error; no partial P is returned.
- * Operators live for this traversal; H/C/next_frontier and temporary blocks live
- * for one iteration.  All intermediate storage is released on success or error.
+ * @param[in] roots Borrowed immutable Boolean QS x S relation.
+ * @param[out] msg Optional error message buffer.
+ * Seen is updated only after the next frontier has consumed its old structure.
+ * C is retained even when the next frontier is empty: its transitions may close
+ * cycles or reach previously discovered states and are essential to phase 2.
  */
 int LG_RpqPath_Traverse
 (
-    GrB_Matrix *P_handle,
-    LG_RpqPath_StoredOwner *P_owner,
-    LG_RpqPath_Workspace *work,
-    GrB_Matrix roots,
-    char *msg
+    LG_RpqPath_MatrixList *list, LG_RpqPath_Workspace *work,
+    GrB_Matrix roots, char *msg
 )
 {
     LG_CLEAR_MSG ;
-    *P_handle = NULL ;
     int info = GrB_SUCCESS ;
-    bool pool_allocation_failed = false ; // preserve failure across reset
-
-    // P and frontier outlive a single iteration.  On success P passes to the
-    // caller; frontier remains local and roots is borrowed throughout.
-    GrB_Matrix P = NULL ;
     GrB_Matrix frontier = NULL ;
     GrB_Index frontier_nvals = 0 ;
-    LG_RpqPath_StoredOwner stored_owner =
-    {
-        .allocations = ATOMIC_VAR_INIT (NULL),
-        .error = ATOMIC_VAR_INIT (GrB_SUCCESS)
-    } ;
-
-    GrB_Scalar stored_context = NULL ;
-    GrB_BinaryOp stored_merge = NULL ;
     LG_RpqPath_LabelOperators *label_ops = NULL ;
     LG_RpqPath_Operators ops = { 0 } ;
-
-    // All temporary C values in this traversal will borrow this local pool.
-    // Its ownership list is emptied and all blocks freed after each step.
+    // Bindings borrow this stable traversal-local pool. Stored values keep
+    // their head pointers only; reconstruction never follows the pool pointer.
     LG_RpqPath_BlockPool pool =
     {
         .allocations = ATOMIC_VAR_INIT (NULL),
         .error = ATOMIC_VAR_INIT (GrB_SUCCESS)
     } ;
-
-    // Setup: create shared operators, per-label bindings, P and the frontier.
     info = LG_RpqPath_CreateStateOperators (&ops, work, msg) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
     info = LG_RpqPath_CreatePredecessorOperators (&ops, work, &pool) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
-    info = LG_RpqPath_CreateAccumulationOperators (&ops, work, &pool) ;
+    info = GrB_UnaryOp_new (&ops.frontier_true, LG_RpqPath_SetTrue,
+        GrB_BOOL, work->predecessor_set_type) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
-
     info = LAGraph_Calloc ((void **) &label_ops, work->nl,
-        sizeof (LG_RpqPath_LabelOperators), msg) ;
+        sizeof (*label_ops), msg) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
     for (size_t a = 0 ; a < work->nl ; a++)
     {
@@ -1013,11 +859,7 @@ int LG_RpqPath_Traverse
             &label_ops[a].context, &ops, &pool, a) ;
         if (info != GrB_SUCCESS) goto traversal_cleanup ;
     }
-    info = LG_RpqPath_CreateStoredMerge (&stored_merge, &stored_context,
-        &ops, &stored_owner) ;
-    if (info != GrB_SUCCESS) goto traversal_cleanup ;
-
-    info = GrB_Matrix_new (&P, work->predecessor_set_type, work->nr, work->ng) ;
+    info = GrB_Matrix_dup (&list->seen, roots) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
     info = GrB_Matrix_dup (&frontier, roots) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
@@ -1026,127 +868,67 @@ int LG_RpqPath_Traverse
 
     while (frontier_nvals != 0)
     {
-        // 1. Create the matrices owned by this iteration.
-        GrB_Matrix H = NULL ;
-        GrB_Matrix C = NULL ;
-        GrB_Matrix next_frontier = NULL ;
-
-        bool updating_P = false ;
-
+        GrB_Matrix H = NULL, C = NULL, next_frontier = NULL ;
         info = GrB_Matrix_new (&H, work->state_set_type, work->nr, work->ng) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_new (&C, work->predecessor_set_type,
-            work->nr, work->ng) ;
+        info = GrB_Matrix_new (&C, work->predecessor_set_type, work->nr, work->ng) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
         info = GrB_Matrix_new (&next_frontier, GrB_BOOL, work->nr, work->ng) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
-
-        // 2. Build C across labels, using the same input frontier for each.
         for (size_t a = 0 ; a < work->nl ; a++)
         {
             if (work->A[a] == NULL || work->N[a] == NULL) continue ;
-
-            // H[p,j] = {q | N_a[q,p] && frontier[q,j]}.  REPLACE discards
-            // the previous label's H values; frontier is only read.
             info = GrB_mxm (H, NULL, NULL, ops.state_semiring,
                 work->N[a], frontier, ops.state_product) ;
             if (info != GrB_SUCCESS) goto iteration_cleanup ;
-            // An inactive label contributes nothing.  Skip its product before
-            // the backend prepares the graph operand for multiplication.
             GrB_Index h_nvals = 0 ;
             info = GrB_Matrix_nvals (&h_nvals, H) ;
             if (info != GrB_SUCCESS) goto iteration_cleanup ;
             if (h_nvals == 0) continue ;
-            // The caller supplies graph directions.  Use AUTO multiplication;
-            // H's column j identifies the predecessor vertex.
             info = GrB_mxm (C, NULL, ops.predecessor_union, label_ops[a].semiring,
                 H, work->A[a], ops.predecessor_product) ;
             if (info != GrB_SUCCESS) goto iteration_cleanup ;
         }
+        info = GrB_Matrix_wait (C, GrB_MATERIALIZE) ;
+        if (info != GrB_SUCCESS) goto iteration_cleanup ;
+        info = atomic_load (&pool.error) ;
+        if (info != GrB_SUCCESS) goto iteration_cleanup ;
 
-        // 3. Compare candidates against OLD P only at positions present in C.
-        // Unchanged candidates produce false; select removes those entries.
-        info = GxB_Matrix_eWiseUnion (next_frontier, C, NULL,
-            ops.has_new_predecessors, C, ops.empty_temporary, P, ops.empty_stored,
-            GrB_DESC_RS) ;
+        // pattern(C) minus Seen; only true values are produced. nvals resolves
+        // the apply before Seen is changed, so the mask uses OLD discovery state.
+        info = GrB_Matrix_apply (next_frontier, list->seen, NULL,
+            ops.frontier_true, C, GrB_DESC_RSC) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_select_BOOL (next_frontier, NULL, NULL,
-            GrB_VALUEEQ_BOOL, next_frontier, true, GrB_DESC_R) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        // Selection leaves only true entries, so nvals is the termination
-        // test.  It also resolves pending entries before P is updated.
         info = GrB_Matrix_nvals (&frontier_nvals, next_frontier) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
-
-        // 4. Extend P with one delta block per changed cell.  P-only cells
-        // reuse their old handles; eWiseUnion also copies C-only records into query-owned blocks.
-        if (frontier_nvals != 0)
-        {
-            updating_P = true ;
-            info = GxB_Matrix_eWiseUnion (P, next_frontier, NULL, stored_merge,
-                C, ops.empty_temporary, P, ops.empty_stored, GrB_DESC_S) ;
-            if (info != GrB_SUCCESS) goto iteration_cleanup ;
-            info = GrB_Matrix_wait (P, GrB_MATERIALIZE) ;
-            if (info != GrB_SUCCESS) goto iteration_cleanup ;
-            info = atomic_load (&stored_owner.error) ;
-            if (info != GrB_SUCCESS) goto iteration_cleanup ;
-
-            // 5. All persistent blocks stay query-owned for shared old chains.
-            // The P wait allows this iteration's temporary C pool to be reset.
-            updating_P = false ;
-        }
-
-        // Transfer the frontier; cleanup must not free the next input.
+        info = GrB_Matrix_eWiseAdd_BinaryOp (list->seen, NULL, NULL,
+            GrB_LOR, list->seen, next_frontier, NULL) ;
+        if (info != GrB_SUCCESS) goto iteration_cleanup ;
+        // Never skip C when frontier_nvals is zero. Keep all transitions, not
+        // only entries surviving the mask: visited destinations still need them.
+        info = LG_RpqPath_MatrixListAppend (list, &C, &pool, msg) ;
+        if (info != GrB_SUCCESS) goto iteration_cleanup ;
         GrB_free (&frontier) ;
-        frontier = next_frontier ;
-        next_frontier = NULL ;
+        frontier = next_frontier ; next_frontier = NULL ;
 
 iteration_cleanup:
-        // 6. On success, the frontier nvals and P wait have finished all
-        // readers of old P and C.  Only failures need extra cleanup waits.
-        // Preserve the first error and check pool.error before resetting it.
-        if (info != GrB_SUCCESS && next_frontier != NULL)
+        // Resolve failed operations before destroying blocks they may read.
+        // Retained matrices own disjoint final blocks; the pool holds only the
+        // current iteration's remaining allocations, including failed results.
+        if (info != GrB_SUCCESS)
         {
-            int cleanup_info = GrB_Matrix_wait (next_frontier, GrB_MATERIALIZE) ;
-            if (info == GrB_SUCCESS) info = cleanup_info ;
+            if (next_frontier != NULL) GrB_Matrix_wait (next_frontier, GrB_MATERIALIZE) ;
+            if (C != NULL) GrB_Matrix_wait (C, GrB_MATERIALIZE) ;
         }
-        if (info != GrB_SUCCESS && C != NULL)
-        {
-            int cleanup_info = GrB_Matrix_wait (C, GrB_MATERIALIZE) ;
-            if (info == GrB_SUCCESS) info = cleanup_info ;
-        }
-        if (updating_P)
-        {
-            // A failed merge may leave partial handles in P.  Finish its
-            // callbacks before resetting C's arena or releasing query blocks.
-            int cleanup_info = GrB_Matrix_wait (P, GrB_MATERIALIZE) ;
-            if (info == GrB_SUCCESS) info = cleanup_info ;
-            GrB_free (&P) ;
-        }
-        int pool_info = atomic_load (&pool.error) ;
-        if (pool_info == GrB_OUT_OF_MEMORY) pool_allocation_failed = true ;
-        if (info == GrB_SUCCESS) info = pool_info ;
-        // H owns inline values; discard C's handles before resetting the pool.
-        GrB_free (&H) ;
-        GrB_free (&C) ;
-        GrB_free (&next_frontier) ;
+        GrB_free (&H) ; GrB_free (&C) ; GrB_free (&next_frontier) ;
+        if (info == GrB_SUCCESS) info = atomic_load (&pool.error) ;
         LG_RpqPath_PoolReset (&pool) ;
         if (info != GrB_SUCCESS) goto traversal_cleanup ;
     }
+    info = GrB_Matrix_wait (list->seen, GrB_MATERIALIZE) ;
 
-    // Return P and all persistent delta blocks for reconstruction.
-    *P_handle = P ;
-    P = NULL ;
-    atomic_store (&P_owner->allocations,
-        atomic_exchange (&stored_owner.allocations, NULL)) ;
 traversal_cleanup:
     GrB_free (&frontier) ;
-    // Drop all matrix handles before freeing any surviving stored buffers.
-    // The owner list also tracks buffers whose handles GraphBLAS discarded.
-    GrB_free (&P) ;
-    LG_RpqPath_StoredRelease (&stored_owner) ;
-    GrB_free (&stored_merge) ;
-    GrB_free (&stored_context) ;
     if (label_ops != NULL)
     {
         for (size_t a = 0 ; a < work->nl ; a++)
@@ -1159,13 +941,11 @@ traversal_cleanup:
     }
     LG_RpqPath_FreeOperators (&ops) ;
     LG_RpqPath_PoolDestroy (&pool) ;
-    if (info == GrB_OUT_OF_MEMORY && pool_allocation_failed)
+    if (info != GrB_SUCCESS)
     {
-        LG_ERROR_MSG ("unable to allocate an RPQ predecessor block") ;
-    }
-    else if (info != GrB_SUCCESS && (msg == NULL || msg[0] == '\0'))
-    {
-        LG_ERROR_MSG ("RPQ matrix traversal failed: info: %d", info) ;
+        LG_RpqPath_MatrixListFree (list) ;
+        if (msg != NULL && msg[0] == '\0')
+            LG_ERROR_MSG ("RPQ matrix-list traversal failed: info: %d", info) ;
     }
     return (info) ;
 }
@@ -1228,9 +1008,100 @@ struct LG_RpqPath_MemoCell
     LG_RpqPath_MemoCell *load_next, *distance_next ;
 } ;
 
+// A single scratch table is reused for each destination's synchronous load.
+// A generation change clears it in O(1), so one large cell does not force a
+// full-capacity memset for every later tiny cell. Equality checks the full
+// (state, vertex, label) triple; the destination is implicit during one load.
 typedef struct
 {
-    GrB_Matrix P, roots ;
+    LG_RpqPath_Predecessor record ;
+    size_t generation ;
+}
+LG_RpqPath_RecordEntry ;
+
+typedef struct
+{
+    LG_RpqPath_RecordEntry *entries ;
+    size_t count, capacity, generation ;
+}
+LG_RpqPath_RecordSet ;
+
+static uint64_t LG_RpqPath_RecordHash (const LG_RpqPath_Predecessor *record)
+{
+    uint64_t hash = LG_RpqPath_Hash (record->state +
+        UINT64_C (0x9e3779b97f4a7c15)) ;
+    hash = LG_RpqPath_Hash (hash ^ record->vertex) ;
+    return (LG_RpqPath_Hash (hash ^ (uint64_t) record->label)) ;
+}
+
+static void LG_RpqPath_RecordClear (LG_RpqPath_RecordSet *set)
+{
+    set->count = 0 ;
+    if (++set->generation == 0)
+    {
+        // Unsigned generation wrap is exceedingly rare, but old slots must
+        // not become live again when generations repeat.
+        if (set->capacity != 0)
+            memset (set->entries, 0, set->capacity * sizeof (*set->entries)) ;
+        set->generation = 1 ;
+    }
+}
+
+static int LG_RpqPath_RecordInsert
+(
+    LG_RpqPath_RecordSet *set, const LG_RpqPath_Predecessor *record,
+    bool *inserted, char *msg
+)
+{
+    *inserted = false ;
+    if (set->generation == 0) LG_RpqPath_RecordClear (set) ;
+    uint64_t hash = LG_RpqPath_RecordHash (record) ;
+    if (set->capacity != 0)
+    {
+        size_t slot = hash & (set->capacity - 1) ;
+        while (set->entries[slot].generation == set->generation)
+        {
+            if (LG_RpqPath_ComparePredecessors (
+                &set->entries[slot].record, record) == 0) return (GrB_SUCCESS) ;
+            slot = (slot + 1) & (set->capacity - 1) ;
+        }
+    }
+    if (set->count >= set->capacity / 2)
+    {
+        if (set->capacity > SIZE_MAX / 2 / sizeof (*set->entries))
+            return (GrB_OUT_OF_MEMORY) ;
+        size_t capacity = set->capacity == 0 ? 16 : 2 * set->capacity ;
+        LG_RpqPath_RecordEntry *entries = NULL ;
+        int info = LAGraph_Calloc ((void **) &entries, capacity,
+            sizeof (*entries), msg) ;
+        if (info != GrB_SUCCESS) return (info) ;
+        for (size_t k = 0 ; k < set->capacity ; k++)
+        {
+            LG_RpqPath_RecordEntry entry = set->entries[k] ;
+            if (entry.generation != set->generation) continue ;
+            size_t slot = LG_RpqPath_RecordHash (&entry.record) & (capacity - 1) ;
+            while (entries[slot].generation == set->generation)
+                slot = (slot + 1) & (capacity - 1) ;
+            entries[slot] = entry ;
+        }
+        LAGraph_Free ((void **) &set->entries, NULL) ;
+        set->entries = entries ; set->capacity = capacity ;
+    }
+    size_t slot = hash & (set->capacity - 1) ;
+    while (set->entries[slot].generation == set->generation)
+        slot = (slot + 1) & (set->capacity - 1) ;
+    set->entries[slot] = (LG_RpqPath_RecordEntry)
+        { .record = *record, .generation = set->generation } ;
+    set->count++ ;
+    *inserted = true ;
+    return (GrB_SUCCESS) ;
+}
+
+typedef struct
+{
+    const LG_RpqPath_MatrixList *candidates ;
+    GrB_Matrix roots ;
+    LG_RpqPath_RecordSet record_set ;
     LG_RpqPath_Result *result ;
     LG_RpqPath_Path *paths ;
     size_t count ;
@@ -1728,20 +1599,31 @@ static int LG_RpqPath_PrepareCell
         work->load_head = cell->load_next ;
         cell->scheduled = false ;
         bool root = false ;
-        LG_RpqPath_PredecessorSet predecessors = { 0 } ;
         int info = GrB_Matrix_extractElement_BOOL (&root, work->roots,
             cell->state, cell->vertex) ;
         if (info != GrB_SUCCESS && info != GrB_NO_VALUE) return (info) ;
-        info = GrB_Matrix_extractElement_UDT (&predecessors, work->P,
-            cell->state, cell->vertex) ;
-        if (info != GrB_SUCCESS && info != GrB_NO_VALUE) return (info) ;
+        // Loading is iterative, not recursive. Mark now to avoid scheduling a
+        // self-loop, but finish ALL matrices before another cell is processed.
+        // Never clear the scratch table between matrices of this destination.
         cell->loaded = true ;
-        for (const LG_RpqPath_Block *block = predecessors.head ;
-             block != NULL ; block = block->previous)
+        LG_RpqPath_RecordClear (&work->record_set) ;
+        for (size_t m = 0 ; m < work->candidates->count ; m++)
         {
+            LG_RpqPath_PredecessorSet predecessors = { 0 } ;
+            info = GrB_Matrix_extractElement_UDT (&predecessors,
+                work->candidates->matrices[m], cell->state, cell->vertex) ;
+            if (info == GrB_NO_VALUE) continue ;
+            if (info != GrB_SUCCESS) return (info) ;
+            const LG_RpqPath_Block *block = predecessors.head ;
+            if (block == NULL) continue ;
             for (size_t k = 0 ; k < block->count ; k++)
             {
                 const LG_RpqPath_Predecessor *record = &block->records[k] ;
+                bool inserted = false ;
+                info = LG_RpqPath_RecordInsert (&work->record_set, record,
+                    &inserted, msg) ;
+                if (info != GrB_SUCCESS) return (info) ;
+                if (!inserted) continue ;
                 LG_RpqPath_MemoCell *source = NULL ;
                 info = LG_RpqPath_MemoGet (work, record->state, record->vertex, &source, msg) ;
                 if (info != GrB_SUCCESS) return (info) ;
@@ -1871,7 +1753,7 @@ static int LG_RpqPath_GenerateTargets
 )
 {
     GrB_Index *vertices = NULL, *roots = NULL, count = 0, root_count = 0 ;
-    int info = LG_RpqPath_TargetColumns (work->P, QF, nqf, ng, &vertices, &count, msg) ;
+    int info = LG_RpqPath_TargetColumns (work->candidates->seen, QF, nqf, ng, &vertices, &count, msg) ;
     if (info != GrB_SUCCESS) goto generate_cleanup ;
     info = LG_RpqPath_TargetColumns (work->roots, QF, nqf, ng, &roots, &root_count, msg) ;
     if (info != GrB_SUCCESS) goto generate_cleanup ;
@@ -1998,13 +1880,13 @@ static int LG_RpqPath_ReconstructShortest
 
 /** Own common reconstruction buffers; semantics drivers own their contexts.
  * Memo vectors are temporary; shared nodes belong to the returned array.
- * No result node refers to P, roots or the reconstruction stack.
+ * No result node refers to a C matrix, roots or the reconstruction stack.
  */
 static int LG_RpqPath_Process
 (
     LG_RpqPath_Path **paths,
     size_t *path_count,
-    GrB_Matrix P,
+    const LG_RpqPath_MatrixList *candidates,
     GrB_Matrix roots,
     const GrB_Index *QF,
     size_t nqf,
@@ -2016,7 +1898,7 @@ static int LG_RpqPath_Process
 {
     *paths = NULL ;
     *path_count = 0 ;
-    LG_RpqPath_Reconstruction reconstruction = { .P = P, .roots = roots,
+    LG_RpqPath_Reconstruction reconstruction = { .candidates = candidates, .roots = roots,
         .limits = limits == NULL ? LG_RpqPath_DefaultLimits : *limits } ;
     int info = reconstruct (&reconstruction, QF, nqf, ng, msg) ;
     if (info == GrB_SUCCESS)
@@ -2041,6 +1923,7 @@ static int LG_RpqPath_Process
         LAGraph_Free ((void **) &edge, NULL) ;
     }
     LAGraph_Free ((void **) &reconstruction.output_index, NULL) ;
+    LAGraph_Free ((void **) &reconstruction.record_set.entries, NULL) ;
     if (info == GrB_SUCCESS && reconstruction.count == 0)
     {
         // An empty result owns no public array, even if an intermediate
@@ -2104,12 +1987,8 @@ static int LG_RpqPath_Query
         return (GrB_INVALID_VALUE) ;
     }
     LG_RpqPath_Workspace *work = NULL ;
-    GrB_Matrix P = NULL, roots = NULL ;
-    LG_RpqPath_StoredOwner P_owner =
-    {
-        .allocations = ATOMIC_VAR_INIT (NULL),
-        .error = ATOMIC_VAR_INIT (GrB_SUCCESS)
-    } ;
+    GrB_Matrix roots = NULL ;
+    LG_RpqPath_MatrixList candidates = { 0 } ;
     int info = LG_RpqPath_Init (&work, R, nl, G, msg) ;
     if (info != GrB_SUCCESS) goto query_cleanup ;
     info = GrB_Matrix_new (&roots, GrB_BOOL, work->nr, work->ng) ;
@@ -2122,17 +2001,16 @@ static int LG_RpqPath_Query
     }
 
     // Stage 1: finish the matrix algorithm, regardless of path semantics.
-    info = LG_RpqPath_Traverse (&P, &P_owner, work, roots, msg) ;
+    info = LG_RpqPath_Traverse (&candidates, work, roots, msg) ;
     if (info != GrB_SUCCESS) goto query_cleanup ;
 
-    // Stage 2: the shared reconstruction only reads P and roots.  Their
-    // storage remains live until reconstruction and result filtering finish.
-    info = LG_RpqPath_Process (paths, path_count, P, roots, QF, nqf,
+    // Stage 2 reads all retained candidate matrices and roots. Their blocks
+    // remain alive until dependency loading and path reconstruction finish.
+    info = LG_RpqPath_Process (paths, path_count, &candidates, roots, QF, nqf,
         work->ng, reconstruct, limits, msg) ;
 
 query_cleanup:
-    GrB_free (&P) ;
-    LG_RpqPath_StoredRelease (&P_owner) ;
+    LG_RpqPath_MatrixListFree (&candidates) ;
     GrB_free (&roots) ;
     LG_RpqPath_Free (&work) ;
     if (info != GrB_SUCCESS && (msg == NULL || msg[0] == '\0'))

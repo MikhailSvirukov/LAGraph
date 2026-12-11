@@ -78,9 +78,7 @@ static void test_jit_types (void)
         LG_RpqPath_BlockPool pool = { 0 } ;
         LG_RpqPath_Operators ops = { 0 } ;
         OK (LG_RpqPath_CreatePredecessorOperators (&ops, work, &pool)) ;
-        OK (LG_RpqPath_CreateAccumulationOperators (&ops, work, &pool)) ;
         check_type (ops.predecessor_context_type) ;
-        check_type (ops.stored_context_type) ;
         LG_RpqPath_FreeOperators (&ops) ;
         LG_RpqPath_Free (&work) ;
         OK (LAGraph_Delete (&R, msg)) ;
