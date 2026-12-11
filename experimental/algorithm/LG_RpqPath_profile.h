@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #define LG_RPQ_COUNTERS(X) \
-    X(temp_allocations) X(temp_records_written) X(product_calls) X(product_records) \
+    X(temp_allocations) X(temp_allocated_bytes) X(temp_records_written) X(product_calls) X(product_records) \
     X(union_calls) X(union_input_records) X(union_duplicates) \
     X(p_allocations) X(p_allocated_bytes) X(p_added_records) X(p_duplicate_records) \
     X(p_changed_cells) X(p_new_cells) \

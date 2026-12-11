@@ -74,8 +74,7 @@ static void test_jit_types (void)
         LG_RpqPath_Workspace *work = NULL ;
         OK (LG_RpqPath_Init (&work, &R, 1, &G, msg)) ;
         check_type (work->state_set_type) ;
-        check_type (work->temporary_set_type) ;
-        check_type (work->stored_set_type) ;
+        check_type (work->predecessor_set_type) ;
         LG_RpqPath_BlockPool pool = { 0 } ;
         LG_RpqPath_Operators ops = { 0 } ;
         OK (LG_RpqPath_CreatePredecessorOperators (&ops, work, &pool)) ;

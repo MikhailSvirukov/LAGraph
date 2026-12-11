@@ -35,7 +35,7 @@ typedef int (*TestQueryFunction)
     LAGraph_RpqPath **paths, size_t *path_count,
     LAGraph_Graph *R, size_t nl,
     const GrB_Index *QS, size_t nqs, const GrB_Index *QF, size_t nqf,
-    LAGraph_Graph *G, const GrB_Index *S, size_t ns, char *msg
+    LAGraph_Graph *G, const GrB_Index *S, size_t ns, const LAGraph_RpqPathLimits *limits, char *msg
 ) ;
 
 typedef struct
@@ -140,7 +140,7 @@ static void test_run_query
         }
     }
     int info = run (paths, count, R, TEST_LABELS, query->QS, query->nqs,
-        query->QF, query->nqf, G, query->S, query->ns, msg) ;
+        query->QF, query->nqf, G, query->S, query->ns, NULL, msg) ;
     TEST_ASSERT_ (info == GrB_SUCCESS, "RPQ query info=%d: %s", info, msg) ;
     for (size_t a = 0 ; a < TEST_LABELS ; a++)
     {
@@ -2085,7 +2085,7 @@ static void test_semantics_backtracking (void)
         LAGraph_RpqPath *paths = NULL ;
         size_t count = 0 ;
         TEST_ASSERT (modes[mode] (&paths, &count, R, TEST_LABELS,
-            QS, 1, QF, 2, G, S, 1, msg) == GrB_SUCCESS) ;
+            QS, 1, QF, 2, G, S, 1, NULL, msg) == GrB_SUCCESS) ;
         TEST_CHECK (count == 2) ;
         bool seen [2] = { false } ;
         for (size_t k = 0 ; k < count ; k++)
