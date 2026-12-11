@@ -155,7 +155,12 @@ static void test_duplicate_dependencies (void)
     OK (GxB_Type_new (&type, sizeof (LG_RpqPath_PredecessorSet),
         "LG_RpqPath_PredecessorSet", LG_RPQ_PREDECESSOR_TYPE_DEFN)) ;
     OK (GrB_Matrix_new (&roots, GrB_BOOL, 3, 3)) ;
-    LG_RpqPath_MatrixList list = { 0 } ;
+    FILE *stream = tmpfile () ; TEST_ASSERT (stream != NULL) ;
+    OK (LAGraph_2RpqPath_SetProfile (stream, "duplicate-fixture", 1, false, msg)) ;
+    LG_RpqPath_Profile storage ;
+    LG_RpqPath_Profile *profile = LG_RpqPath_ProfileOpen (&storage) ;
+    TEST_ASSERT (profile != NULL) ;
+    LG_RpqPath_MatrixList list = { .profile = profile } ;
     LG_RpqPath_BlockPool pool = { 0 } ;
     OK (GrB_Matrix_new (&list.seen, GrB_BOOL, 3, 3)) ;
     for (size_t m = 0 ; m < 4 ; m++)
@@ -185,6 +190,11 @@ static void test_duplicate_dependencies (void)
     OK (LG_RpqPath_Process (&paths, &count, &list, roots, NULL, 0, 3,
         inspect_dependencies, NULL, msg)) ;
     TEST_CHECK (paths == NULL && count == 0) ;
+    TEST_CHECK (profile->record_duplicates == 2 && profile->record_unique == 4) ;
+    TEST_CHECK (profile->dependencies == 4 && profile->record_rehashes > 0) ;
+    OK (LG_RpqPath_ProfileClose (profile)) ;
+    OK (LAGraph_2RpqPath_SetProfile (NULL, NULL, 0, false, msg)) ;
+    TEST_CHECK (fclose (stream) == 0) ;
     LG_RpqPath_MatrixListFree (&list) ;
     LG_RpqPath_PoolDestroy (&pool) ;
     GrB_free (&roots) ; GrB_free (&type) ;

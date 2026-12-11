@@ -22,6 +22,7 @@
 
 #include "LG_internal.h"
 #include "LAGraphX.h"
+#include "LG_RpqPath_profile.h"
 #include <stdatomic.h>
 
 // Input correctness is the caller's responsibility.
@@ -172,6 +173,7 @@ typedef struct LG_RpqPath_BlockPool
 {
     _Atomic (LG_RpqPath_Block *) allocations ;
     atomic_int error ;
+    LG_RpqPath_Profile *profile ;
 }
 LG_RpqPath_BlockPool ;
 
@@ -214,6 +216,8 @@ static int LG_RpqPath_BlockAllocate
     LG_RpqPath_Block *head = atomic_load (&pool->allocations) ;
     do { block->allocation_next = head ; }
     while (!atomic_compare_exchange_weak (&pool->allocations, &head, block)) ;
+    LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_temp_allocations, 1) ;
+    LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_temp_allocated_bytes, bytes) ;
     *result = block ;
     return (GrB_SUCCESS) ;
 }
@@ -301,6 +305,12 @@ static void LG_RpqPath_UnionPredecessors (void *z, const void *x, const void *y)
             result.head = block ;
         }
     }
+    LG_RpqPath_ProfileAdd (result.pool->profile, LG_RPQ_union_calls, 1) ;
+    LG_RpqPath_ProfileAdd (result.pool->profile, LG_RPQ_union_input_records, left_count + right_count) ;
+    size_t written = result.head == NULL ? 0 : result.head->count ;
+    LG_RpqPath_ProfileAdd (result.pool->profile, LG_RPQ_union_duplicates,
+        left_count + right_count >= written ? left_count + right_count - written : 0) ;
+    LG_RpqPath_ProfileAdd (result.pool->profile, LG_RPQ_temp_records_written, written) ;
     *(LG_RpqPath_PredecessorSet *) z = result ;
 }
 
@@ -341,6 +351,10 @@ static void LG_RpqPath_CollectPredecessors
             result.head = block ;
         }
     }
+    LG_RpqPath_ProfileAdd (context->pool->profile, LG_RPQ_product_calls, 1) ;
+    size_t produced = result.head == NULL ? 0 : result.head->count ;
+    LG_RpqPath_ProfileAdd (context->pool->profile, LG_RPQ_product_records, produced) ;
+    LG_RpqPath_ProfileAdd (context->pool->profile, LG_RPQ_temp_records_written, produced) ;
     *(LG_RpqPath_PredecessorSet *) z = result ;
 }
 
@@ -358,6 +372,147 @@ static void LG_RpqPath_CollectPredecessors
     "#define LG_RPQ_PREDECESSOR_CONTEXT_DEFINED\n" \
     "typedef struct { struct LG_RpqPath_BlockPool *pool; size_t label; " \
     "} LG_RpqPath_PredecessorContext;\n#endif\n"
+// Matrix snapshots run only after materialization, outside operation timers.
+// kind: 0 BOOL, 1 H state sets, 2 C temporary sets, 3 P stored sets.
+static int LG_RpqPath_ProfilePointerOrder (const void *a, const void *b)
+{
+    uintptr_t x = (uintptr_t) *(const void *const *) a ;
+    uintptr_t y = (uintptr_t) *(const void *const *) b ;
+    return (x > y) - (x < y) ;
+}
+static void LG_RpqPath_ProfileMatrix (LG_RpqPath_Profile *p,
+    const char *name, GrB_Matrix matrix, int kind)
+{
+    if (p == NULL || matrix == NULL) return ;
+    double start = LAGraph_WallClockTime () ;
+    GrB_Index nvals = 0, rows = 0, cols = 0 ;
+    size_t bytes = 0 ;
+    int32_t format = 0, sparsity = 0 ;
+    GxB_Iterator it = NULL ;
+    void *value = NULL ;
+    const void **blocks = NULL ;
+    size_t block_count = 0, block_capacity = 0 ;
+    uint64_t records = 0, nonempty = 0, max_records = 0, chain_sum = 0, chain_max = 0 ;
+    int info = GrB_Matrix_nvals (&nvals, matrix) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    info = GrB_Matrix_nrows (&rows, matrix) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    info = GrB_Matrix_ncols (&cols, matrix) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    info = GxB_Matrix_memoryUsage (&bytes, matrix) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    info = GxB_Matrix_Option_get_INT32 (matrix, GxB_FORMAT, &format) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    info = GxB_Matrix_Option_get_INT32 (matrix, GxB_SPARSITY_STATUS, &sparsity) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    size_t value_size = kind == 1 ? sizeof (LG_RpqPath_StateSet) + rows * sizeof (GrB_Index) :
+        kind == 2 ? sizeof (LG_RpqPath_PredecessorSet) : sizeof (LG_RpqPath_PredecessorSet) ;
+    value = malloc (value_size) ;
+    if (value == NULL) { info = GrB_OUT_OF_MEMORY ; goto snapshot_end ; }
+    info = GxB_Iterator_new (&it) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    info = GxB_Matrix_Iterator_attach (it, matrix, NULL) ;
+    if (info != GrB_SUCCESS) goto snapshot_end ;
+    for (info = GxB_Matrix_Iterator_seek (it, 0) ; info == GrB_SUCCESS ;
+         info = GxB_Matrix_Iterator_next (it))
+    {
+        uint64_t count = 0, chain = 0 ;
+        if (kind == 0) count = GxB_Iterator_get_BOOL (it) ? 1 : 0 ;
+        else
+        {
+            GxB_Iterator_get_UDT (it, value) ;
+            if (kind == 1) count = ((LG_RpqPath_StateSet *) value)->count ;
+            else
+            {
+                const LG_RpqPath_PredecessorSet *set = value ;
+                count = set->head == NULL ? 0 : set->head->count ;
+                for (const LG_RpqPath_Block *b = set->head ; b != NULL ; b = NULL)
+                {
+                    chain++ ;
+                    if (block_count == block_capacity)
+                    {
+                        if (block_capacity > SIZE_MAX / 2 / sizeof (*blocks))
+                        { info = GrB_OUT_OF_MEMORY ; goto snapshot_end ; }
+                        size_t cap = block_capacity == 0 ? 64 : 2 * block_capacity ;
+                        const void **grown = realloc (blocks, cap * sizeof (*blocks)) ;
+                        if (grown == NULL) { info = GrB_OUT_OF_MEMORY ; goto snapshot_end ; }
+                        blocks = grown ; block_capacity = cap ;
+                    }
+                    blocks[block_count++] = b ;
+                }
+            }
+        }
+        records += count ; nonempty += count != 0 ;
+        if (count > max_records) max_records = count ;
+        chain_sum += chain ; if (chain > chain_max) chain_max = chain ;
+    }
+    if (info == GxB_EXHAUSTED) info = GrB_SUCCESS ;
+snapshot_end: ;
+    char key[96] ;
+#define SNAP_U(suffix, n) do { snprintf (key, sizeof (key), "%s_%s", name, suffix) ; LG_RpqPath_ProfileU (p, key, n) ; } while (0)
+    snprintf (key, sizeof (key), "%s_snapshot_status", name) ;
+    LG_RpqPath_ProfileD (p, key, info) ;
+    if (info == GrB_SUCCESS)
+    {
+        SNAP_U ("nvals", nvals) ; SNAP_U ("rows", rows) ; SNAP_U ("cols", cols) ;
+        SNAP_U ("matrix_bytes", bytes) ; SNAP_U ("format", format) ; SNAP_U ("sparsity", sparsity) ;
+        SNAP_U ("records", records) ; SNAP_U ("nonempty", nonempty) ; SNAP_U ("records_max", max_records) ;
+        SNAP_U ("chain_sum", chain_sum) ; SNAP_U ("chain_max", chain_max) ;
+        if (kind >= 2)
+        {
+            if (block_count > 1) qsort (blocks, block_count, sizeof (*blocks), LG_RpqPath_ProfilePointerOrder) ;
+            uint64_t unique = 0, reachable_bytes = 0, slots = 0 ;
+            for (size_t k = 0 ; k < block_count ; k++)
+                if (k == 0 || blocks[k] != blocks[k-1])
+                {
+                    const LG_RpqPath_Block *block = blocks[k] ;
+                    unique++ ; slots += block->capacity ;
+                    reachable_bytes += sizeof (*block) + block->capacity * sizeof (LG_RpqPath_Predecessor) ;
+                }
+            SNAP_U ("reachable_blocks", unique) ;
+            SNAP_U ("reachable_bytes", reachable_bytes) ;
+            SNAP_U ("reachable_slots", slots) ;
+            SNAP_U ("unused_slots", slots >= records ? slots - records : 0) ;
+            SNAP_U ("snapshot_scratch_bytes", block_capacity * sizeof (*blocks) + value_size) ;
+        }
+    }
+    else p->failed = true ;
+#undef SNAP_U
+    GrB_free (&it) ; free (value) ; free (blocks) ;
+    double elapsed = 1000 * (LAGraph_WallClockTime () - start) ;
+    p->stats_ms += elapsed ;
+    snprintf (key, sizeof (key), "%s_snapshot_ms", name) ;
+    LG_RpqPath_ProfileD (p, key, elapsed) ;
+}
+// Account allocation capacity, including intermediates and unused union tails.
+static void LG_RpqPath_ProfilePool (LG_RpqPath_Profile *p, LG_RpqPath_BlockPool *pool)
+{
+    if (p == NULL) return ;
+    double start = LAGraph_WallClockTime () ;
+    uint64_t count = 0, records = 0, slots = 0, bytes = 0 ;
+    for (const LG_RpqPath_Block *b = atomic_load (&pool->allocations) ;
+         b != NULL ; b = b->allocation_next)
+    {
+        count++ ; records += b->count ; slots += b->capacity ;
+        bytes += sizeof (*b) + b->capacity * sizeof (LG_RpqPath_Predecessor) ;
+    }
+    LG_RpqPath_ProfileU (p, "pool_blocks", count) ;
+    LG_RpqPath_ProfileU (p, "pool_bytes", bytes) ;
+    LG_RpqPath_ProfileU (p, "pool_records", records) ;
+    LG_RpqPath_ProfileU (p, "pool_slots", slots) ;
+    LG_RpqPath_ProfileU (p, "pool_unused_slots", slots - records) ;
+    p->stats_ms += 1000 * (LAGraph_WallClockTime () - start) ;
+}
+static void LG_RpqPath_ProfileCounters (LG_RpqPath_Profile *p, bool reset)
+{
+    if (p == NULL) return ;
+    for (int k = 0 ; k < LG_RPQ_COUNTER_COUNT ; k++)
+    {
+        uint64_t value = reset ? atomic_exchange (&p->counters[k], 0) : atomic_load (&p->counters[k]) ;
+        LG_RpqPath_ProfileU (p, LG_RpqPath_CounterNames[k], value) ;
+    }
+}
+
 // One traversal produces a collection of immutable candidate matrices. The
 // Seen matrix contains all reachable configurations, including roots; it is
 // retained for sparse accepting-target selection during reconstruction.
@@ -367,6 +522,8 @@ typedef struct
     size_t count, capacity ;
     GrB_Matrix seen ;
     LG_RpqPath_Block *allocations ;
+    LG_RpqPath_Profile *profile ;
+    size_t matrix_bytes, block_bytes, block_count, record_count, slots ;
 }
 LG_RpqPath_MatrixList ;
 
@@ -433,17 +590,44 @@ static int LG_RpqPath_MatrixListAppend
     while (block != NULL)
     {
         LG_RpqPath_Block *next = block->allocation_next ;
+        size_t bytes = sizeof (*block) + block->capacity * sizeof (LG_RpqPath_Predecessor) ;
         if (block->retained)
         {
+            list->block_bytes += bytes ; list->block_count++ ;
+            list->record_count += block->count ; list->slots += block->capacity ;
+            LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_retained_blocks, 1) ;
+            LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_retained_records, block->count) ;
+            LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_retained_bytes, bytes) ;
             block->allocation_next = list->allocations ;
             list->allocations = block ;
         }
-        else LAGraph_Free ((void **) &block, NULL) ;
+        else
+        {
+            LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_freed_temp_blocks, 1) ;
+            LG_RpqPath_ProfileAdd (pool->profile, LG_RPQ_freed_temp_bytes, bytes) ;
+            LAGraph_Free ((void **) &block, NULL) ;
+        }
         block = next ;
     }
+    size_t bytes = 0 ;
+    if (GxB_Matrix_memoryUsage (&bytes, *C) == GrB_SUCCESS) list->matrix_bytes += bytes ;
     list->matrices[list->count++] = *C ;
     *C = NULL ;
     return (GrB_SUCCESS) ;
+}
+
+// Cumulative ownership totals; no repeated scan of all retained C matrices.
+static void LG_RpqPath_ProfileCollection (const LG_RpqPath_MatrixList *list)
+{
+    LG_RpqPath_Profile *p = list->profile ;
+    LG_RpqPath_ProfileU (p, "saved_matrices", list->count) ;
+    LG_RpqPath_ProfileU (p, "saved_matrix_bytes", list->matrix_bytes) ;
+    LG_RpqPath_ProfileU (p, "saved_block_bytes", list->block_bytes) ;
+    LG_RpqPath_ProfileU (p, "saved_blocks", list->block_count) ;
+    LG_RpqPath_ProfileU (p, "saved_records", list->record_count) ;
+    LG_RpqPath_ProfileU (p, "saved_slots", list->slots) ;
+    LG_RpqPath_ProfileU (p, "saved_unused_slots", list->slots - list->record_count) ;
+    LG_RpqPath_ProfileU (p, "matrix_list_bytes", list->capacity * sizeof (*list->matrices)) ;
 }
 
 // A structural candidate position denotes a reachable configuration. No
@@ -473,6 +657,7 @@ typedef struct
     GrB_Type predecessor_set_type ;  // C handle: one immutable block per cell
 
     // Traversal matrices are local to Traverse, never stored in this context.
+    LG_RpqPath_Profile *profile ;
 }
 LG_RpqPath_Workspace ;
 
@@ -830,6 +1015,8 @@ int LG_RpqPath_Traverse
 {
     LG_CLEAR_MSG ;
     int info = GrB_SUCCESS ;
+    LG_RpqPath_Profile *profile = work->profile ;
+    list->profile = profile ;
     GrB_Matrix frontier = NULL ;
     GrB_Index frontier_nvals = 0 ;
     LG_RpqPath_LabelOperators *label_ops = NULL ;
@@ -839,7 +1026,7 @@ int LG_RpqPath_Traverse
     LG_RpqPath_BlockPool pool =
     {
         .allocations = ATOMIC_VAR_INIT (NULL),
-        .error = ATOMIC_VAR_INIT (GrB_SUCCESS)
+        .error = ATOMIC_VAR_INIT (GrB_SUCCESS), .profile = profile
     } ;
     info = LG_RpqPath_CreateStateOperators (&ops, work, msg) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
@@ -859,59 +1046,66 @@ int LG_RpqPath_Traverse
             &label_ops[a].context, &ops, &pool, a) ;
         if (info != GrB_SUCCESS) goto traversal_cleanup ;
     }
-    info = GrB_Matrix_dup (&list->seen, roots) ;
-    if (info != GrB_SUCCESS) goto traversal_cleanup ;
-    info = GrB_Matrix_dup (&frontier, roots) ;
-    if (info != GrB_SUCCESS) goto traversal_cleanup ;
-    info = GrB_Matrix_nvals (&frontier_nvals, frontier) ;
-    if (info != GrB_SUCCESS) goto traversal_cleanup ;
+    LG_RPQ_CALL ("copy_roots", list->seen, GrB_Matrix_dup (&list->seen, roots), traversal_cleanup) ;
+    LG_RPQ_CALL ("copy_roots", frontier, GrB_Matrix_dup (&frontier, roots), traversal_cleanup) ;
+    LG_RPQ_CALL ("nvals", NULL, GrB_Matrix_nvals (&frontier_nvals, frontier), traversal_cleanup) ;
 
     while (frontier_nvals != 0)
     {
+        double iteration_start = LG_RpqPath_ProfileClock (profile) ;
+        double stats_before = profile == NULL ? 0 : profile->stats_ms ;
+        if (profile != NULL) { profile->iteration++ ; profile->label = -1 ; }
+        LG_RpqPath_ProfileEvent (profile, "begin") ;
+        LG_RpqPath_ProfileMatrix (profile, "frontier", frontier, 0) ;
+        LG_RpqPath_ProfileMatrix (profile, "Seen", list->seen, 0) ;
         GrB_Matrix H = NULL, C = NULL, next_frontier = NULL ;
-        info = GrB_Matrix_new (&H, work->state_set_type, work->nr, work->ng) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_new (&C, work->predecessor_set_type, work->nr, work->ng) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_new (&next_frontier, GrB_BOOL, work->nr, work->ng) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
+        LG_RPQ_CALL ("new_H", H, GrB_Matrix_new (&H, work->state_set_type, work->nr, work->ng), iteration_cleanup) ;
+        LG_RPQ_CALL ("new_C", C, GrB_Matrix_new (&C, work->predecessor_set_type, work->nr, work->ng), iteration_cleanup) ;
+        LG_RPQ_CALL ("new_next_frontier", next_frontier, GrB_Matrix_new (&next_frontier, GrB_BOOL, work->nr, work->ng), iteration_cleanup) ;
         for (size_t a = 0 ; a < work->nl ; a++)
         {
+            if (profile != NULL) profile->label = (int64_t) a ;
             if (work->A[a] == NULL || work->N[a] == NULL) continue ;
-            info = GrB_mxm (H, NULL, NULL, ops.state_semiring,
-                work->N[a], frontier, ops.state_product) ;
-            if (info != GrB_SUCCESS) goto iteration_cleanup ;
+            LG_RPQ_CALL ("mxm1", H, GrB_mxm (H, NULL, NULL, ops.state_semiring,
+                work->N[a], frontier, ops.state_product), iteration_cleanup) ;
             GrB_Index h_nvals = 0 ;
-            info = GrB_Matrix_nvals (&h_nvals, H) ;
-            if (info != GrB_SUCCESS) goto iteration_cleanup ;
+            LG_RPQ_CALL ("nvals", NULL, GrB_Matrix_nvals (&h_nvals, H), iteration_cleanup) ;
+            LG_RpqPath_ProfileMatrix (profile, "H", H, 1) ;
             if (h_nvals == 0) continue ;
-            info = GrB_mxm (C, NULL, ops.predecessor_union, label_ops[a].semiring,
-                H, work->A[a], ops.predecessor_product) ;
-            if (info != GrB_SUCCESS) goto iteration_cleanup ;
+            LG_RPQ_CALL ("mxm2", C, GrB_mxm (C, NULL, ops.predecessor_union, label_ops[a].semiring,
+                H, work->A[a], ops.predecessor_product), iteration_cleanup) ;
+            LG_RpqPath_ProfileMatrix (profile, "C", C, 2) ;
+            LG_RpqPath_ProfilePool (profile, &pool) ;
         }
-        info = GrB_Matrix_wait (C, GrB_MATERIALIZE) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
+        LG_RPQ_CALL ("materialize_C", C, GrB_Matrix_wait (C, GrB_MATERIALIZE), iteration_cleanup) ;
         info = atomic_load (&pool.error) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
 
+        if (profile != NULL) profile->label = -1 ;
+        LG_RpqPath_ProfileEvent (profile, "products_done") ;
+        LG_RpqPath_ProfileMatrix (profile, "C", C, 2) ;
+        LG_RpqPath_ProfilePool (profile, &pool) ;
         // pattern(C) minus Seen; only true values are produced. nvals resolves
         // the apply before Seen is changed, so the mask uses OLD discovery state.
-        info = GrB_Matrix_apply (next_frontier, list->seen, NULL,
-            ops.frontier_true, C, GrB_DESC_RSC) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_nvals (&frontier_nvals, next_frontier) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_eWiseAdd_BinaryOp (list->seen, NULL, NULL,
-            GrB_LOR, list->seen, next_frontier, NULL) ;
-        if (info != GrB_SUCCESS) goto iteration_cleanup ;
+        LG_RPQ_CALL ("front_apply", next_frontier, GrB_Matrix_apply (next_frontier, list->seen, NULL,
+            ops.frontier_true, C, GrB_DESC_RSC), iteration_cleanup) ;
+        LG_RPQ_CALL ("nvals", NULL, GrB_Matrix_nvals (&frontier_nvals, next_frontier), iteration_cleanup) ;
+        LG_RPQ_CALL ("seen_update", list->seen, GrB_Matrix_eWiseAdd_BinaryOp (list->seen, NULL, NULL,
+            GrB_LOR, list->seen, next_frontier, NULL), iteration_cleanup) ;
         // Never skip C when frontier_nvals is zero. Keep all transitions, not
         // only entries surviving the mask: visited destinations still need them.
+        LG_RpqPath_ProfileMatrix (profile, "next_frontier", next_frontier, 0) ;
+        LG_RpqPath_ProfileMatrix (profile, "Seen", list->seen, 0) ;
+        double append_start = LG_RpqPath_ProfileClock (profile) ;
         info = LG_RpqPath_MatrixListAppend (list, &C, &pool, msg) ;
+        info = LG_RpqPath_ProfileOperation (profile, "save_C", NULL, append_start, info) ;
+        LG_RpqPath_ProfileCollection (list) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
         GrB_free (&frontier) ;
         frontier = next_frontier ; next_frontier = NULL ;
 
-iteration_cleanup:
+iteration_cleanup: ;
+        double cleanup_start = LG_RpqPath_ProfileClock (profile) ;
         // Resolve failed operations before destroying blocks they may read.
         // Retained matrices own disjoint final blocks; the pool holds only the
         // current iteration's remaining allocations, including failed results.
@@ -923,6 +1117,17 @@ iteration_cleanup:
         GrB_free (&H) ; GrB_free (&C) ; GrB_free (&next_frontier) ;
         if (info == GrB_SUCCESS) info = atomic_load (&pool.error) ;
         LG_RpqPath_PoolReset (&pool) ;
+        LG_RpqPath_ProfileEvent (profile, "iteration_end") ;
+        LG_RpqPath_ProfileCounters (profile, true) ;
+        if (profile != NULL)
+        {
+            LG_RpqPath_ProfileD (profile, "cleanup_ms", 1000 * (LAGraph_WallClockTime () - cleanup_start)) ;
+            LG_RpqPath_ProfileD (profile, "iteration_ms", 1000 * (LAGraph_WallClockTime () - iteration_start)) ;
+            LG_RpqPath_ProfileD (profile, "snapshots_ms", profile->stats_ms - stats_before) ;
+            LG_RpqPath_ProfileU (profile, "frontier_out", frontier_nvals) ;
+            LG_RpqPath_ProfileD (profile, "status", info) ;
+            LG_RpqPath_ProfileFlush (profile) ;
+        }
         if (info != GrB_SUCCESS) goto traversal_cleanup ;
     }
     info = GrB_Matrix_wait (list->seen, GrB_MATERIALIZE) ;
@@ -1023,6 +1228,7 @@ typedef struct
 {
     LG_RpqPath_RecordEntry *entries ;
     size_t count, capacity, generation ;
+    LG_RpqPath_Profile *profile ;
 }
 LG_RpqPath_RecordSet ;
 
@@ -1036,9 +1242,11 @@ static uint64_t LG_RpqPath_RecordHash (const LG_RpqPath_Predecessor *record)
 
 static void LG_RpqPath_RecordClear (LG_RpqPath_RecordSet *set)
 {
+    if (set->profile != NULL) set->profile->record_clears++ ;
     set->count = 0 ;
     if (++set->generation == 0)
     {
+        if (set->profile != NULL) set->profile->record_wrap_clears++ ;
         // Unsigned generation wrap is exceedingly rare, but old slots must
         // not become live again when generations repeat.
         if (set->capacity != 0)
@@ -1053,6 +1261,8 @@ static int LG_RpqPath_RecordInsert
     bool *inserted, char *msg
 )
 {
+    LG_RpqPath_Profile *p = set->profile ;
+    if (p != NULL) p->record_attempts++ ;
     *inserted = false ;
     if (set->generation == 0) LG_RpqPath_RecordClear (set) ;
     uint64_t hash = LG_RpqPath_RecordHash (record) ;
@@ -1061,8 +1271,10 @@ static int LG_RpqPath_RecordInsert
         size_t slot = hash & (set->capacity - 1) ;
         while (set->entries[slot].generation == set->generation)
         {
+            if (p != NULL) p->record_probes++ ;
             if (LG_RpqPath_ComparePredecessors (
-                &set->entries[slot].record, record) == 0) return (GrB_SUCCESS) ;
+                &set->entries[slot].record, record) == 0)
+            { if (p != NULL) p->record_duplicates++ ; return (GrB_SUCCESS) ; }
             slot = (slot + 1) & (set->capacity - 1) ;
         }
     }
@@ -1086,6 +1298,11 @@ static int LG_RpqPath_RecordInsert
         }
         LAGraph_Free ((void **) &set->entries, NULL) ;
         set->entries = entries ; set->capacity = capacity ;
+        if (p != NULL)
+        {
+            p->record_rehashes++ ;
+            if (capacity > p->record_capacity_peak) p->record_capacity_peak = capacity ;
+        }
     }
     size_t slot = hash & (set->capacity - 1) ;
     while (set->entries[slot].generation == set->generation)
@@ -1093,9 +1310,11 @@ static int LG_RpqPath_RecordInsert
     set->entries[slot] = (LG_RpqPath_RecordEntry)
         { .record = *record, .generation = set->generation } ;
     set->count++ ;
+    if (p != NULL) p->record_unique++ ;
     *inserted = true ;
     return (GrB_SUCCESS) ;
 }
+
 
 typedef struct
 {
@@ -1114,8 +1333,60 @@ typedef struct
     size_t output_capacity ;
     bool shortest ;
     LAGraph_RpqPathLimits limits ;
+    LG_RpqPath_Profile *profile ;
 }
 LG_RpqPath_Reconstruction ;
+
+// Cumulative progress, sampled at safe points in the single-threaded driver.
+static void LG_RpqPath_ProfileReconstruction (LG_RpqPath_Reconstruction *work, bool force)
+{
+    LG_RpqPath_Profile *p = work->profile ;
+    if (p == NULL || (!force && LAGraph_WallClockTime () < p->next_sample)) return ;
+    double start = LAGraph_WallClockTime () ;
+    p->next_sample = start + 0.1 ;
+    LG_RpqPath_ProfileEvent (p, force ? "final" : "sample") ;
+    p->iteration = ++p->samples ;
+#define RU(n) LG_RpqPath_ProfileU (p, #n, p->n)
+    RU(pairs) ; RU(propagate_calls) ; RU(active_returns) ; RU(max_depth) ;
+    RU(reject_length) ; RU(reject_shortest) ; RU(reject_semantics) ; RU(accepted) ;
+    RU(memo_attempts) ; RU(memo_duplicates) ; RU(prefixes) ; RU(prefix_max) ; RU(path_blocks) ;
+    RU(publish_attempts) ; RU(publish_duplicates) ; RU(published) ;
+    RU(published_length_sum) ; RU(published_length_max) ;
+    RU(matrix_lookups) ; RU(record_attempts) ; RU(record_duplicates) ; RU(record_unique) ;
+    RU(record_probes) ; RU(record_rehashes) ; RU(record_clears) ; RU(record_wrap_clears) ; RU(record_capacity_peak) ;
+    RU(loaded_cells) ; RU(dependencies) ; RU(read_blocks) ; RU(read_records) ;
+    RU(activate_steps) ; RU(visit_inserts) ; RU(visit_erases) ; RU(visited_count) ; RU(visited_capacity) ;
+    RU(load_pending) ; RU(load_peak) ; RU(distance_pending) ; RU(distance_peak) ; RU(distance_relaxations) ; RU(targets) ;
+#undef RU
+    LG_RpqPath_ProfileU (p, "record_table_bytes", work->record_set.capacity * sizeof (*work->record_set.entries)) ;
+    LG_RpqPath_ProfileD (p, "record_hash_ms", p->record_hash_ms) ;
+    LG_RpqPath_ProfileD (p, "record_clear_ms", p->record_clear_ms) ;
+    LG_RpqPath_ProfileD (p, "matrix_lookup_ms", p->matrix_lookup_ms) ;
+    LG_RpqPath_ProfileU (p, "memo_cells", work->memo_count) ;
+    LG_RpqPath_ProfileU (p, "answers_before_filter", p->published) ;
+    LG_RpqPath_ProfileU (p, "answers", work->count) ;
+    LG_RpqPath_ProfileU (p, "count_limit", p->count_limit) ;
+    LG_RpqPath_ProfileD (p, "join_ms", p->join_ms) ;
+    LG_RpqPath_ProfileD (p, "memo_ms", p->memo_ms) ;
+    LG_RpqPath_ProfileD (p, "publish_ms", p->publish_ms) ;
+    LG_RpqPath_ProfileD (p, "prepare_ms", p->prepare_ms) ;
+    LG_RpqPath_ProfileD (p, "first_answer_ms", p->first_answer_ms) ;
+    size_t memo_bytes = work->memo_capacity * sizeof (*work->memo) + work->memo_count * sizeof (LG_RpqPath_MemoCell) ;
+    for (size_t k = 0 ; k < work->memo_capacity ; k++)
+        if (work->memo[k] != NULL)
+            memo_bytes += work->memo[k]->capacity * (sizeof (*work->memo[k]->paths) + sizeof (*work->memo[k]->index)) ;
+    size_t result_bytes = work->result == NULL ? 0 : offsetof (LG_RpqPath_Result, paths) +
+        work->result->capacity * sizeof (LG_RpqPath_Path) ;
+    LG_RpqPath_ProfileU (p, "memo_bytes", memo_bytes) ;
+    LG_RpqPath_ProfileU (p, "dependency_bytes", p->dependencies * sizeof (LG_RpqPath_MemoEdge)) ;
+    LG_RpqPath_ProfileU (p, "node_bytes", p->path_blocks * sizeof (LG_RpqPath_PathBlock)) ;
+    LG_RpqPath_ProfileU (p, "result_bytes", result_bytes) ;
+    LG_RpqPath_ProfileU (p, "output_index_bytes", work->output_capacity * sizeof (*work->output_index)) ;
+    LG_RpqPath_ProfileU (p, "visited_bytes", p->visited_bytes) ;
+    LG_RpqPath_ProfileU (p, "profile_buffer_bytes", p->capacity) ;
+    p->stats_ms += 1000 * (LAGraph_WallClockTime () - start) ;
+    LG_RpqPath_ProfileFlush (p) ;
+}
 
 static LG_RpqPath_CachedNode *LG_RpqPath_NodeStorage (const LG_RpqPath_Node *node)
 {
@@ -1267,6 +1538,8 @@ static int LG_RpqPath_MemoExtend
     char *msg
 )
 {
+    LG_RpqPath_Profile *profile = work->profile ;
+    if (profile != NULL) profile->memo_attempts++ ;
     uint64_t hash = LG_RpqPath_Hash (cell->vertex + UINT64_C (0x9e3779b97f4a7c15)) ;
     if (prefix != NULL) hash = LG_RpqPath_Hash (hash ^
         LG_RpqPath_NodeStorage (prefix)->hash ^ LG_RpqPath_Hash (label)) ;
@@ -1276,7 +1549,8 @@ static int LG_RpqPath_MemoExtend
              saved != NULL ; saved = saved->hash_next)
         {
             if (saved->hash == hash && (prefix == NULL || saved->node.label == label) &&
-                LG_RpqPath_EqualNodes (saved->node.prefix, prefix)) return (GrB_SUCCESS) ;
+                LG_RpqPath_EqualNodes (saved->node.prefix, prefix))
+            { if (profile != NULL) profile->memo_duplicates++ ; return (GrB_SUCCESS) ; }
         }
     }
     if (cell->count == cell->capacity)
@@ -1312,6 +1586,7 @@ static int LG_RpqPath_MemoExtend
         next->next = block ;
         next->count = 0 ;
         work->result->blocks = block = next ;
+        if (profile != NULL) profile->path_blocks++ ;
     }
     size_t slot = hash & (cell->capacity - 1) ;
     LG_RpqPath_CachedNode *stored = &block->nodes[block->count++] ;
@@ -1322,6 +1597,8 @@ static int LG_RpqPath_MemoExtend
         .hash = hash, .hash_next = cell->index[slot] } ;
     cell->index[slot] = stored ;
     cell->paths[cell->count++] = &stored->node ;
+    if (profile != NULL)
+    { profile->prefixes++ ; if (cell->count > profile->prefix_max) profile->prefix_max = cell->count ; }
     return (GrB_SUCCESS) ;
 }
 
@@ -1332,6 +1609,8 @@ static int LG_RpqPath_Publish
     char *msg
 )
 {
+    LG_RpqPath_Profile *profile = work->profile ;
+    if (profile != NULL) profile->publish_attempts++ ;
     LG_RpqPath_CachedNode *node = LG_RpqPath_NodeStorage (path) ;
     if (work->output_capacity != 0)
     {
@@ -1339,7 +1618,7 @@ static int LG_RpqPath_Publish
             work->output_index[node->hash & (work->output_capacity - 1)] ;
             saved != NULL ; saved = saved->output_next)
             if (saved->hash == node->hash && LG_RpqPath_EqualNodes (&saved->node, path))
-                return (GrB_SUCCESS) ;
+                { if (profile != NULL) profile->publish_duplicates++ ; return (GrB_SUCCESS) ; }
     }
     if (work->count >= work->output_capacity)
     {
@@ -1366,6 +1645,13 @@ static int LG_RpqPath_Publish
     node->output_next = work->output_index[slot] ;
     work->output_index[slot] = node ;
     work->paths[work->count++] = (LG_RpqPath_Path) { .length = path->length, .tail = path } ;
+    if (profile != NULL)
+    {
+        if (profile->published++ == 0) profile->first_answer_ms = 1000 * (LAGraph_WallClockTime () - profile->start) ;
+        profile->published_length_sum += path->length ;
+        if (path->length > profile->published_length_max) profile->published_length_max = path->length ;
+        if (work->count >= work->limits.max_count) profile->count_limit = true ;
+    }
     return (GrB_SUCCESS) ;
 }
 
@@ -1483,6 +1769,7 @@ typedef struct
     LG_RpqPath_Visited visited ;
     const LG_RpqPath_Node *active ;
     bool edges ;
+    LG_RpqPath_Profile *profile ;
 }
 LG_RpqPath_JoinContext ;
 
@@ -1518,18 +1805,28 @@ static int LG_RpqPath_ActivatePrefix
             {
                 LG_RpqPath_NodeKey (old, context->edges, key) ;
                 LG_RpqPath_VisitErase (&context->visited, key) ;
+                if (context->profile != NULL) context->profile->visit_erases++ ;
             }
+            if (context->profile != NULL) context->profile->activate_steps++ ;
             old = old->prefix ;
         }
-        else common = common->prefix ;
+        else { if (context->profile != NULL) context->profile->activate_steps++ ; common = common->prefix ; }
     }
     for (const LG_RpqPath_Node *node = path ; node != common ; node = node->prefix)
     {
+        if (context->profile != NULL) context->profile->activate_steps++ ;
         if (context->edges && node->prefix == NULL) continue ;
         LG_RpqPath_NodeKey (node, context->edges, key) ;
         bool inserted ;
         int info = LG_RpqPath_VisitInsert (&context->visited, key, &inserted, msg) ;
         if (info != GrB_SUCCESS) return (info) ;
+        if (context->profile != NULL) context->profile->visit_inserts += inserted ;
+    }
+    if (context->profile != NULL)
+    {
+        context->profile->visited_count = context->visited.count ;
+        context->profile->visited_capacity = context->visited.capacity ;
+        context->profile->visited_bytes = context->visited.capacity * sizeof (LG_RpqPath_VisitedEntry) ;
     }
     context->active = path ;
     return (GrB_SUCCESS) ;
@@ -1574,7 +1871,14 @@ static void LG_RpqPath_RelaxDistance
 {
     if (!work->shortest || distance >= cell->distance) return ;
     cell->distance = distance ;
+    if (work->profile != NULL) work->profile->distance_relaxations++ ;
     if (cell->distance_queued) return ;
+    if (work->profile != NULL)
+    {
+        work->profile->distance_pending++ ;
+        if (work->profile->distance_pending > work->profile->distance_peak)
+            work->profile->distance_peak = work->profile->distance_pending ;
+    }
     cell->distance_queued = true ;
     cell->distance_next = NULL ;
     if (work->distance_tail != NULL) work->distance_tail->distance_next = cell ;
@@ -1590,6 +1894,7 @@ static int LG_RpqPath_PrepareCell
 )
 {
     if (target->loaded) return (GrB_SUCCESS) ;
+    if (work->profile != NULL) { work->profile->load_pending++ ; if (work->profile->load_peak == 0) work->profile->load_peak = 1 ; }
     target->scheduled = true ;
     target->load_next = work->load_head ;
     work->load_head = target ;
@@ -1606,22 +1911,34 @@ static int LG_RpqPath_PrepareCell
         // self-loop, but finish ALL matrices before another cell is processed.
         // Never clear the scratch table between matrices of this destination.
         cell->loaded = true ;
+        if (work->profile != NULL) { work->profile->loaded_cells++ ; work->profile->load_pending-- ; }
+        double clear_start = LG_RpqPath_ProfileClock (work->profile) ;
         LG_RpqPath_RecordClear (&work->record_set) ;
+        if (work->profile != NULL) work->profile->record_clear_ms += 1000 * (LAGraph_WallClockTime () - clear_start) ;
         for (size_t m = 0 ; m < work->candidates->count ; m++)
         {
             LG_RpqPath_PredecessorSet predecessors = { 0 } ;
+            double lookup_start = LG_RpqPath_ProfileClock (work->profile) ;
             info = GrB_Matrix_extractElement_UDT (&predecessors,
                 work->candidates->matrices[m], cell->state, cell->vertex) ;
+            if (work->profile != NULL)
+            {
+                work->profile->matrix_lookups++ ;
+                work->profile->matrix_lookup_ms += 1000 * (LAGraph_WallClockTime () - lookup_start) ;
+            }
             if (info == GrB_NO_VALUE) continue ;
             if (info != GrB_SUCCESS) return (info) ;
             const LG_RpqPath_Block *block = predecessors.head ;
             if (block == NULL) continue ;
+            if (work->profile != NULL) { work->profile->read_blocks++ ; work->profile->read_records += block->count ; }
             for (size_t k = 0 ; k < block->count ; k++)
             {
                 const LG_RpqPath_Predecessor *record = &block->records[k] ;
                 bool inserted = false ;
+                double hash_start = LG_RpqPath_ProfileClock (work->profile) ;
                 info = LG_RpqPath_RecordInsert (&work->record_set, record,
                     &inserted, msg) ;
+                if (work->profile != NULL) work->profile->record_hash_ms += 1000 * (LAGraph_WallClockTime () - hash_start) ;
                 if (info != GrB_SUCCESS) return (info) ;
                 if (!inserted) continue ;
                 LG_RpqPath_MemoCell *source = NULL ;
@@ -1634,16 +1951,23 @@ static int LG_RpqPath_PrepareCell
                     .label = record->label, .dependent_next = source->dependents,
                     .allocation_next = work->edges } ;
                 work->edges = source->dependents = edge ;
+                if (work->profile != NULL) work->profile->dependencies++ ;
                 if (source->distance != SIZE_MAX)
                     LG_RpqPath_RelaxDistance (work, cell, source->distance + 1) ;
                 if (!source->loaded && !source->scheduled)
                 {
+                    if (work->profile != NULL)
+                    {
+                        work->profile->load_pending++ ;
+                        if (work->profile->load_pending > work->profile->load_peak) work->profile->load_peak = work->profile->load_pending ;
+                    }
                     source->scheduled = true ;
                     source->load_next = work->load_head ;
                     work->load_head = source ;
                 }
             }
         }
+        if (work->profile != NULL && (work->profile->loaded_cells & 4095) == 0) LG_RpqPath_ProfileReconstruction (work, false) ;
         if (root)
         {
             LG_RpqPath_RelaxDistance (work, cell, 0) ;
@@ -1659,6 +1983,7 @@ static int LG_RpqPath_PrepareCell
         work->distance_head = cell->distance_next ;
         if (work->distance_head == NULL) work->distance_tail = NULL ;
         cell->distance_queued = false ;
+        if (work->profile != NULL) work->profile->distance_pending-- ;
         for (LG_RpqPath_MemoEdge *edge = cell->dependents ; edge != NULL ;
              edge = edge->dependent_next)
             LG_RpqPath_RelaxDistance (work, edge->destination, cell->distance + 1) ;
@@ -1676,26 +2001,44 @@ static int LG_RpqPath_Propagate
     LG_RpqPath_JoinFn join, void *context, char *msg
 )
 {
-    if (edge->active) return (GrB_SUCCESS) ;
+    LG_RpqPath_Profile *profile = work->profile ;
+    if (profile != NULL) profile->propagate_calls++ ;
+    if (edge->active)
+    { if (profile != NULL) profile->active_returns++ ; return (GrB_SUCCESS) ; }
+    if (profile != NULL) { profile->depth++ ; if (profile->depth > profile->max_depth) profile->max_depth = profile->depth ; }
     edge->active = true ;
     int info = GrB_SUCCESS ;
     while (edge->cursor < edge->source->count && work->count < work->limits.max_count)
     {
         // Cache vectors may move during recursion; immutable prefix nodes do not.
         const LG_RpqPath_Node *prefix = edge->source->paths[edge->cursor++] ;
-        if (prefix->length >= work->limits.max_length || (work->shortest &&
-            prefix->length + 1 != edge->destination->distance)) continue ;
+        if (profile != NULL)
+        {
+            profile->pairs++ ;
+            if ((profile->pairs & 4095) == 0) LG_RpqPath_ProfileReconstruction (work, false) ;
+        }
+        if (prefix->length >= work->limits.max_length)
+        { if (profile != NULL) profile->reject_length++ ; continue ; }
+        if (work->shortest && prefix->length + 1 != edge->destination->distance)
+        { if (profile != NULL) profile->reject_shortest++ ; continue ; }
         bool accept = false ;
+        double timer = LG_RpqPath_ProfileClock (profile) ;
         info = join (prefix, edge, context, &accept, msg) ;
+        if (profile != NULL) profile->join_ms += 1000 * (LAGraph_WallClockTime () - timer) ;
         if (info != GrB_SUCCESS) break ;
-        if (!accept) continue ;
+        if (!accept) { if (profile != NULL) profile->reject_semantics++ ; continue ; }
+        if (profile != NULL) profile->accepted++ ;
         size_t count = edge->destination->count ;
+        timer = LG_RpqPath_ProfileClock (profile) ;
         info = LG_RpqPath_MemoExtend (work, edge->destination, prefix, edge->label, msg) ;
+        if (profile != NULL) profile->memo_ms += 1000 * (LAGraph_WallClockTime () - timer) ;
         if (info != GrB_SUCCESS) break ;
         if (count == edge->destination->count) continue ;
         if (edge->destination == work->target)
         {
+            timer = LG_RpqPath_ProfileClock (profile) ;
             info = LG_RpqPath_Publish (work, edge->destination->paths[count], msg) ;
+            if (profile != NULL) profile->publish_ms += 1000 * (LAGraph_WallClockTime () - timer) ;
             if (info != GrB_SUCCESS) break ;
         }
         for (LG_RpqPath_MemoEdge *next = edge->destination->dependents ; next != NULL &&
@@ -1706,6 +2049,7 @@ static int LG_RpqPath_Propagate
         }
         if (info != GrB_SUCCESS) break ;
     }
+    if (profile != NULL) profile->depth-- ;
     edge->active = false ;
     return (info) ;
 }
@@ -1777,7 +2121,10 @@ static int LG_RpqPath_GenerateTargets
             info = LG_RpqPath_MemoGet (work, QF[k], vertices[i], &target, msg) ;
             if (info != GrB_SUCCESS) goto generate_cleanup ;
             LG_RpqPath_MemoEdge *previous_edges = work->edges ;
+            double prepare_start = LG_RpqPath_ProfileClock (work->profile) ;
+            if (work->profile != NULL) work->profile->targets++ ;
             info = LG_RpqPath_PrepareCell (work, target, msg) ;
+            if (work->profile != NULL) work->profile->prepare_ms += 1000 * (LAGraph_WallClockTime () - prepare_start) ;
             if (info != GrB_SUCCESS) goto generate_cleanup ;
             work->target = target ;
             for (size_t emitted = 0 ; emitted < target->count &&
@@ -1816,7 +2163,7 @@ static int LG_RpqPath_ReconstructSimple
     LG_RpqPath_Reconstruction *work, const GrB_Index *QF, size_t nqf, GrB_Index ng, char *msg
 )
 {
-    LG_RpqPath_JoinContext context = { 0 } ;
+    LG_RpqPath_JoinContext context = { .profile = work->profile } ;
     int info = LG_RpqPath_GenerateTargets (work, QF, nqf, ng,
         LG_RpqPath_JoinRestricted, &context, msg) ;
     LAGraph_Free ((void **) &context.visited.entries, NULL) ;
@@ -1828,7 +2175,7 @@ static int LG_RpqPath_ReconstructTrails
     LG_RpqPath_Reconstruction *work, const GrB_Index *QF, size_t nqf, GrB_Index ng, char *msg
 )
 {
-    LG_RpqPath_JoinContext context = { .edges = true } ;
+    LG_RpqPath_JoinContext context = { .edges = true, .profile = work->profile } ;
     int info = LG_RpqPath_GenerateTargets (work, QF, nqf, ng,
         LG_RpqPath_JoinRestricted, &context, msg) ;
     LAGraph_Free ((void **) &context.visited.entries, NULL) ;
@@ -1880,7 +2227,7 @@ static int LG_RpqPath_ReconstructShortest
 
 /** Own common reconstruction buffers; semantics drivers own their contexts.
  * Memo vectors are temporary; shared nodes belong to the returned array.
- * No result node refers to a C matrix, roots or the reconstruction stack.
+ * No result node refers to P, roots or the reconstruction stack.
  */
 static int LG_RpqPath_Process
 (
@@ -1896,11 +2243,14 @@ static int LG_RpqPath_Process
     char *msg
 )
 {
+    LG_RpqPath_Profile *profile = candidates->profile ;
     *paths = NULL ;
     *path_count = 0 ;
-    LG_RpqPath_Reconstruction reconstruction = { .candidates = candidates, .roots = roots,
+    LG_RpqPath_Reconstruction reconstruction = { .candidates = candidates, .roots = roots, .profile = profile,
         .limits = limits == NULL ? LG_RpqPath_DefaultLimits : *limits } ;
+    reconstruction.record_set.profile = profile ;
     int info = reconstruct (&reconstruction, QF, nqf, ng, msg) ;
+    LG_RpqPath_ProfileReconstruction (&reconstruction, true) ;
     if (info == GrB_SUCCESS)
     {
         *paths = reconstruction.paths ;
@@ -1986,33 +2336,98 @@ static int LG_RpqPath_Query
         if (msg != NULL) snprintf (msg, LAGRAPH_MSG_LEN, "max_count must be positive") ;
         return (GrB_INVALID_VALUE) ;
     }
+    LG_RpqPath_Profile profile_storage ;
+    LG_RpqPath_Profile *profile = LG_RpqPath_ProfileOpen (&profile_storage) ;
+    double stage_start = LG_RpqPath_ProfileClock (profile) ;
+    LG_RpqPath_ProfileText (profile, "baseline", "matrix-list-seen") ;
+    LG_RpqPath_ProfileText (profile, "semantics", reconstruct == LG_RpqPath_ReconstructSimple ? "simple" :
+        reconstruct == LG_RpqPath_ReconstructTrails ? "trails" : reconstruct == LG_RpqPath_ReconstructShortest ? "shortest" : "all") ;
+    LG_RpqPath_ProfileU (profile, "labels", nl) ;
+    LG_RpqPath_ProfileU (profile, "nqs", nqs) ; LG_RpqPath_ProfileU (profile, "nqf", nqf) ;
+    LG_RpqPath_ProfileU (profile, "ns", ns) ;
+    LG_RpqPath_ProfileU (profile, "max_length", limits == NULL ? LG_RpqPath_DefaultLimits.max_length : limits->max_length) ;
+    LG_RpqPath_ProfileU (profile, "max_count", limits == NULL ? LG_RpqPath_DefaultLimits.max_count : limits->max_count) ;
+    int32_t threads = 0, jit = 0 ;
+    if (profile != NULL)
+    {
+        GxB_Global_Option_get_INT32 (GxB_NTHREADS, &threads) ;
+        GxB_Global_Option_get_INT32 (GxB_JIT_C_CONTROL, &jit) ;
+        LG_RpqPath_ProfileU (profile, "threads", threads) ; LG_RpqPath_ProfileU (profile, "jit", jit) ;
+    }
     LG_RpqPath_Workspace *work = NULL ;
-    GrB_Matrix roots = NULL ;
     LG_RpqPath_MatrixList candidates = { 0 } ;
+    GrB_Matrix roots = NULL ;
     int info = LG_RpqPath_Init (&work, R, nl, G, msg) ;
     if (info != GrB_SUCCESS) goto query_cleanup ;
-    info = GrB_Matrix_new (&roots, GrB_BOOL, work->nr, work->ng) ;
-    if (info != GrB_SUCCESS) goto query_cleanup ;
+    LG_RpqPath_ProfileU (profile, "vertices", work->ng) ;
+    LG_RpqPath_ProfileU (profile, "states", work->nr) ;
+    for (size_t a = 0 ; profile != NULL && a < nl ; a++)
+    {
+        profile->label = (int64_t) a ;
+        LG_RpqPath_ProfileMatrix (profile, "N", work->N[a], 0) ;
+        LG_RpqPath_ProfileMatrix (profile, "A", work->A[a], 0) ;
+    }
+    if (profile != NULL) profile->label = -1 ;
+    LG_RPQ_CALL ("new_roots", roots,
+        GrB_Matrix_new (&roots, GrB_BOOL, work->nr, work->ng), query_cleanup) ;
     if (nqs > 0 && ns > 0)
     {
-        info = GrB_Matrix_assign_BOOL (roots, NULL, NULL, true,
-            QS, nqs, S, ns, NULL) ;
-        if (info != GrB_SUCCESS) goto query_cleanup ;
+        LG_RPQ_CALL ("assign_roots", roots, GrB_Matrix_assign_BOOL (roots, NULL, NULL, true,
+            QS, nqs, S, ns, NULL), query_cleanup) ;
+        LG_RpqPath_ProfileMatrix (profile, "roots", roots, 0) ;
     }
 
+    if (profile != NULL)
+    {
+        LG_RpqPath_ProfileEvent (profile, "setup_end") ;
+        LG_RpqPath_ProfileD (profile, "total_ms", 1000 * (LAGraph_WallClockTime () - stage_start)) ;
+        profile->phase = "traverse" ; stage_start = LAGraph_WallClockTime () ;
+    }
     // Stage 1: finish the matrix algorithm, regardless of path semantics.
+    work->profile = profile ;
     info = LG_RpqPath_Traverse (&candidates, work, roots, msg) ;
     if (info != GrB_SUCCESS) goto query_cleanup ;
 
-    // Stage 2 reads all retained candidate matrices and roots. Their blocks
-    // remain alive until dependency loading and path reconstruction finish.
+    if (profile != NULL)
+    {
+        LG_RpqPath_ProfileEvent (profile, "end") ;
+        LG_RpqPath_ProfileD (profile, "total_ms", 1000 * (LAGraph_WallClockTime () - stage_start)) ;
+        LG_RpqPath_ProfileU (profile, "iterations", profile->iteration) ;
+        LG_RpqPath_ProfileFlush (profile) ;
+        profile->phase = "reconstruct" ; profile->iteration = 0 ; stage_start = LAGraph_WallClockTime () ;
+    }
+    // Stage 2: reconstruction reads all saved C matrices and roots. Their
+    // storage remains live until reconstruction and result filtering finish.
     info = LG_RpqPath_Process (paths, path_count, &candidates, roots, QF, nqf,
         work->ng, reconstruct, limits, msg) ;
 
 query_cleanup:
+    if (profile != NULL)
+    {
+        LG_RpqPath_ProfileEvent (profile, "end") ;
+        LG_RpqPath_ProfileD (profile, "total_ms", 1000 * (LAGraph_WallClockTime () - stage_start)) ;
+        profile->phase = "query" ; profile->iteration = 0 ;
+    }
+    stage_start = LG_RpqPath_ProfileClock (profile) ;
     LG_RpqPath_MatrixListFree (&candidates) ;
     GrB_free (&roots) ;
     LG_RpqPath_Free (&work) ;
+    if (profile != NULL)
+    {
+        LG_RpqPath_ProfileEvent (profile, "end") ;
+        LG_RpqPath_ProfileD (profile, "cleanup_ms", 1000 * (LAGraph_WallClockTime () - stage_start)) ;
+        LG_RpqPath_ProfileD (profile, "total_ms", 1000 * (LAGraph_WallClockTime () - profile->start)) ;
+        LG_RpqPath_ProfileD (profile, "snapshot_ms", profile->stats_ms) ;
+        LG_RpqPath_ProfileD (profile, "io_ms", profile->io_ms) ;
+        LG_RpqPath_ProfileD (profile, "status", info) ;
+        LG_RpqPath_ProfileU (profile, "paths", *path_count) ;
+        int profile_info = LG_RpqPath_ProfileClose (profile) ;
+        if (info == GrB_SUCCESS && profile_info != GrB_SUCCESS)
+        {
+            LG_RpqPath_FreePaths (paths, *path_count) ; *path_count = 0 ;
+            info = profile_info ;
+        }
+    }
     if (info != GrB_SUCCESS && (msg == NULL || msg[0] == '\0'))
     {
         LG_ERROR_MSG ("RPQ query failed: info: %d", info) ;

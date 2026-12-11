@@ -138,3 +138,16 @@ commit [`be04a0e42b4f074fac159ead9d5840880b2704cd`](https://github.com/DrTimothy
 Both products retain AUTO selection. Definitions of the two-pointer UDT are
 provided for internal JIT copy/select kernels; custom indexed multipliers use
 generic callbacks. No GraphBLAS fork is required.
+
+## Internal profiling variant
+
+This branch keeps the matrix-list algorithm and adds instrumentation inside C.
+The benchmark supplies a caller-owned FILE through SetProfile; the algorithm
+writes schema-2 TSV records and never closes that FILE. In addition to existing
+product, allocation, semantic and memo counters, events include front_apply,
+seen_update and save_C, with structure snapshots and cumulative collection
+bytes/blocks/records. Reconstruction records all-matrix lookups, full-triple
+hash attempts, unique/duplicate keys, occupied-slot probes, growth/reset costs,
+capacity and memory. Repeated dependencies are counted before being skipped.
+Profile operation wrappers explicitly materialize outputs; snapshots, I/O and
+clock reads add costs, so compare performance on the ordinary branch as well.
