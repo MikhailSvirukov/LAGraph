@@ -29,15 +29,6 @@
 // Defaults apply when the caller supplies no per-query limits.
 static const LAGraph_RpqPathLimits LG_RpqPath_DefaultLimits = { 60000, 100000 } ;
 
-// Small temporary sets dominate RPQ workloads. Keep blocks compact while
-// retaining chained storage for larger sets; builds may override this value.
-#ifndef LG_RPQ_PATH_BLOCK_CAPACITY
-#define LG_RPQ_PATH_BLOCK_CAPACITY 4
-#endif
-#if LG_RPQ_PATH_BLOCK_CAPACITY < 1
-#error "LG_RPQ_PATH_BLOCK_CAPACITY must be positive"
-#endif
-
 //------------------------------------------------------------------------------
 // Predecessor records and first-product state sets (H)
 //------------------------------------------------------------------------------
@@ -162,151 +153,121 @@ static void LG_RpqPath_CollectState
 }
 
 //------------------------------------------------------------------------------
-// Temporary predecessor sets (C): pool and operations
+// Shared predecessor values: one sorted C block or an immutable P delta chain
 //------------------------------------------------------------------------------
 
-// next links blocks of one immutable temporary value.  allocation_next links
-// every malloc allocation owned by the iteration, including intermediate blocks
-// whose UDT handles GraphBLAS has discarded.  The two chains are independent.
-typedef struct LG_RpqPath_PredecessorBlock
+// records/previous are immutable after publication. allocation_next is a
+// separate ownership list, including intermediate results discarded by GraphBLAS.
+// capacity records the actual allocation, which may exceed count after a union.
+typedef struct LG_RpqPath_Block
 {
-    size_t count ;
-    LG_RpqPath_Predecessor records [LG_RPQ_PATH_BLOCK_CAPACITY] ;
-    struct LG_RpqPath_PredecessorBlock *next ;
-    struct LG_RpqPath_PredecessorBlock *allocation_next ;
+    size_t count, capacity ;
+    const struct LG_RpqPath_Block *previous ;
+    struct LG_RpqPath_Block *allocation_next ;
+    bool retained ;                 // changed only after all callbacks finish
+    LG_RpqPath_Predecessor records [] ;
 }
-LG_RpqPath_PredecessorBlock ;
+LG_RpqPath_Block ;
 
-// Blocks are allocated lazily by callbacks and registered with an atomic list
-// push.  No block is removed until all readers finish at the end of the step.
-// The error flag carries malloc failures out of callbacks with void returns.
 typedef struct LG_RpqPath_BlockPool
 {
-    _Atomic (LG_RpqPath_PredecessorBlock *) allocations ;
+    _Atomic (LG_RpqPath_Block *) allocations ;
     atomic_int error ;
 }
 LG_RpqPath_BlockPool ;
 
-// GraphBLAS copies this handle by value, not the blocks it references.  A
-// published set must remain immutable: a copied UDT may still share its head.
-// Records are distinct and sorted lexicographically by (state, vertex, label)
-// across the whole chain, including block boundaries.
+typedef LG_RpqPath_BlockPool LG_RpqPath_StoredOwner ;
+
+// Both matrices use this single registered GraphBLAS type. C owns one globally
+// sorted block; P owns a chain of individually sorted, disjoint delta blocks.
+// The borrowed pool is used only by C's reduction callbacks during traversal.
+// Reconstruction reads head/count only and never dereferences that context.
 typedef struct
 {
-    LG_RpqPath_BlockPool *pool ;     // borrowed owner; alive for the traversal
-    LG_RpqPath_PredecessorBlock *head ;  // NULL denotes an empty temporary set
+    LG_RpqPath_BlockPool *pool ;
+    LG_RpqPath_Block *head ;
+    size_t count ;                   // total records, including previous blocks
+    uint64_t bloom [2] ;             // covers the complete value, also in C
 }
-LG_RpqPath_TemporarySet ;
+LG_RpqPath_PredecessorSet ;
 
-/**
- * @brief Allocate an empty block and register it before publishing its handle.
- * @param[in,out] pool Initialized allocations/error atomics.  Allocation uses
- *     LAGraph_Malloc; failure sets error to GrB_OUT_OF_MEMORY.
- * @return A pool-owned block with count=0 and next=NULL, or NULL on failure.
- * CAS publishes an immutable ownership link; no lock is held across malloc.
- * No nodes are removed while callbacks run, so retries cannot encounter ABA.
- * PoolReset releases all blocks after their readers finish.
- */
-static LG_RpqPath_PredecessorBlock *LG_RpqPath_PoolAcquire
+static uint64_t LG_RpqPath_Hash (uint64_t x)
+{
+    x = (x ^ (x >> 30)) * UINT64_C (0xbf58476d1ce4e5b9) ;
+    x = (x ^ (x >> 27)) * UINT64_C (0x94d049bb133111eb) ;
+    return (x ^ (x >> 31)) ;
+}
+
+static void LG_RpqPath_BloomBits
 (
-    LG_RpqPath_BlockPool *pool
+    const LG_RpqPath_Predecessor *record, uint64_t bits [2]
+)
+{
+    uint64_t h = LG_RpqPath_Hash (record->state +
+        UINT64_C (0x9e3779b97f4a7c15)) ;
+    h = LG_RpqPath_Hash (h ^ record->vertex) ;
+    h = LG_RpqPath_Hash (h ^ (uint64_t) record->label) ;
+    bits[0] = (UINT64_C (1) << (h & 63)) |
+              (UINT64_C (1) << ((h >> 6) & 63)) ;
+    bits[1] = (UINT64_C (1) << ((h >> 12) & 63)) |
+              (UINT64_C (1) << ((h >> 18) & 63)) ;
+}
+
+// Register before publishing the pointer. Concurrent callbacks only prepend;
+// no block can disappear until the owning matrix operations have finished.
+static int LG_RpqPath_BlockAllocate
+(
+    LG_RpqPath_BlockPool *pool, size_t capacity,
+    LG_RpqPath_Block **result, char *msg
+)
+{
+    *result = NULL ;
+    if (capacity > (SIZE_MAX - sizeof (LG_RpqPath_Block)) /
+        sizeof (LG_RpqPath_Predecessor)) return (GrB_OUT_OF_MEMORY) ;
+    size_t bytes = sizeof (LG_RpqPath_Block) +
+        capacity * sizeof (LG_RpqPath_Predecessor) ;
+    LG_RpqPath_Block *block = NULL ;
+    int info = LAGraph_Malloc ((void **) &block, 1, bytes, msg) ;
+    if (info != GrB_SUCCESS) return (info) ;
+    block->count = 0 ; block->capacity = capacity ;
+    block->previous = NULL ; block->retained = false ;
+    LG_RpqPath_Block *head = atomic_load (&pool->allocations) ;
+    do { block->allocation_next = head ; }
+    while (!atomic_compare_exchange_weak (&pool->allocations, &head, block)) ;
+    *result = block ;
+    return (GrB_SUCCESS) ;
+}
+
+static LG_RpqPath_Block *LG_RpqPath_PoolAcquire
+(
+    LG_RpqPath_BlockPool *pool, size_t capacity
 )
 {
     if (atomic_load (&pool->error) != GrB_SUCCESS) return (NULL) ;
-    LG_RpqPath_PredecessorBlock *block = NULL ;
-    int info = LAGraph_Malloc ((void **) &block, 1,
-        sizeof (LG_RpqPath_PredecessorBlock), NULL) ;
-    if (info != GrB_SUCCESS)
-    {
-        atomic_store (&pool->error, GrB_OUT_OF_MEMORY) ;
-        return (NULL) ;
-    }
-    block->count = 0 ;
-    block->next = NULL ;
-    LG_RpqPath_PredecessorBlock *head = atomic_load (&pool->allocations) ;
-    do
-    {
-        block->allocation_next = head ;
-    }
-    while (!atomic_compare_exchange_weak (&pool->allocations, &head, block)) ;
+    LG_RpqPath_Block *block = NULL ;
+    int info = LG_RpqPath_BlockAllocate (pool, capacity, &block, NULL) ;
+    if (info != GrB_SUCCESS) atomic_store (&pool->error, info) ;
     return (block) ;
 }
 
-/**
- * @brief Free all temporary blocks and clear the pool error flag.
- * @param[in,out] pool Initialized pool; may be empty.  No blocks are retained.
- * @pre All readers have finished and temporary handles have been discarded.
- *     On success, P has copied new triples into persistent blocks.  Read pool->error before reset.
- */
+// Reset only after all matrices/callbacks have stopped reading these blocks.
 static void LG_RpqPath_PoolReset (LG_RpqPath_BlockPool *pool)
 {
-    LG_RpqPath_PredecessorBlock *block =
-        atomic_exchange (&pool->allocations, NULL) ;
+    LG_RpqPath_Block *block = atomic_exchange (&pool->allocations, NULL) ;
     while (block != NULL)
     {
-        LG_RpqPath_PredecessorBlock *next = block->allocation_next ;
+        LG_RpqPath_Block *next = block->allocation_next ;
         LAGraph_Free ((void **) &block, NULL) ;
         block = next ;
     }
     atomic_store (&pool->error, GrB_SUCCESS) ;
 }
 
-/**
- * @brief Release any blocks remaining after traversal completion or failure.
- * @param[in,out] pool Non-NULL initialized pool; may already be empty.
- * @pre No callbacks are active and no surviving value references these blocks.
- */
 static void LG_RpqPath_PoolDestroy (LG_RpqPath_BlockPool *pool)
 {
     LG_RpqPath_PoolReset (pool) ;
 }
 
-/**
- * @brief Append a predecessor to a private temporary value.
- * @param[in,out] set Unpublished set with a valid pool and an unshared chain.
- * @param[in,out] tail Local last-block pointer, initially NULL; retained across
- *     calls and updated when a new block is attached.
- * @param[in] record Record to copy, in strictly increasing lexicographic order.
- * @return True on success; false on allocation failure (pool error is set).
- * Partial chains remain pool-owned and are released at the end of the step.
- */
-static bool LG_RpqPath_TemporaryAppend
-(
-    LG_RpqPath_TemporarySet *set,
-    LG_RpqPath_PredecessorBlock **tail,
-    const LG_RpqPath_Predecessor *record
-)
-{
-    LG_RpqPath_PredecessorBlock *block = *tail ;
-    if (block == NULL || block->count == LG_RPQ_PATH_BLOCK_CAPACITY)
-    {
-        LG_RpqPath_PredecessorBlock *next =
-            LG_RpqPath_PoolAcquire (set->pool) ;
-        if (next == NULL) return (false) ;
-        if (block == NULL)
-        {
-            set->head = next ;
-        }
-        else
-        {
-            block->next = next ;
-        }
-        block = next ;
-        *tail = block ;
-    }
-    block->records[block->count] = *record ;
-    block->count++ ;
-    return (true) ;
-}
-
-/**
- * @brief Compare predecessor records in the order used by temporary sets.
- *
- * @param[in] left Non-NULL first record.
- * @param[in] right Non-NULL second record.
- * @return -1, 0 or 1 when left is less than, equal to or greater than right
- *     lexicographically by state, then vertex, then label.
- */
 static int LG_RpqPath_ComparePredecessors
 (
     const LG_RpqPath_Predecessor *left,
@@ -322,94 +283,47 @@ static int LG_RpqPath_ComparePredecessors
     return (0) ;
 }
 
-/**
- * @brief Advance one input cursor across a temporary set's block chain.
- *
- * @param[in,out] block Address of the current non-NULL immutable block pointer.
- *     Becomes the next block, or NULL at the end of the set, when exhausted.
- * @param[in,out] index Index of a valid current record.  Incremented within
- *     the block and reset to zero when advancing to the next block.
- */
-static void LG_RpqPath_TemporaryAdvance
-(
-    const LG_RpqPath_PredecessorBlock **block,
-    size_t *index
-)
-{
-    (*index)++ ;
-    if (*index == (*block)->count)
-    {
-        *block = (*block)->next ;
-        *index = 0 ;
-    }
-}
-
-/**
- * @brief Union immutable temporary sets into a new private block chain.
- * @param[out] z TemporarySet buffer; may alias x or y (handles are read first).
- * @param[in] x Sorted first set, including the empty monoid identity.
- * @param[in] y Sorted second set from the same pool.
- * Two cursors merge and deduplicate in O(|x| + |y|); a local tail appends records.
- * Allocation failure returns an empty handle and sets the pool error; the caller
- * must wait and discard the failed result.  Input chains are never modified.
- */
+// C reduction still merges sorted sets. Reserve the upper bound in one
+// allocation, write once, and retain the actual distinct count. Input handles
+// are captured first because GraphBLAS may alias z with an operand.
 static void LG_RpqPath_UnionPredecessors (void *z, const void *x, const void *y)
 {
-    LG_RpqPath_TemporarySet left = *(const LG_RpqPath_TemporarySet *) x ;
-    LG_RpqPath_TemporarySet right = *(const LG_RpqPath_TemporarySet *) y ;
-    LG_RpqPath_TemporarySet result = { .pool = left.pool, .head = NULL } ;
-    LG_RpqPath_PredecessorBlock *tail = NULL ;
-    const LG_RpqPath_PredecessorBlock *left_block = left.head ;
-    const LG_RpqPath_PredecessorBlock *right_block = right.head ;
-    size_t left_index = 0, right_index = 0 ;
-
-    if (atomic_load (&result.pool->error) == GrB_SUCCESS)
+    LG_RpqPath_PredecessorSet left = *(const LG_RpqPath_PredecessorSet *) x ;
+    LG_RpqPath_PredecessorSet right = *(const LG_RpqPath_PredecessorSet *) y ;
+    LG_RpqPath_PredecessorSet result = { .pool = left.pool } ;
+    if (left.count > SIZE_MAX - right.count)
+        atomic_store (&result.pool->error, GrB_OUT_OF_MEMORY) ;
+    else if (left.count + right.count != 0)
     {
-        while (left_block != NULL || right_block != NULL)
+        LG_RpqPath_Block *block = LG_RpqPath_PoolAcquire (
+            result.pool, left.count + right.count) ;
+        if (block != NULL)
         {
-            const LG_RpqPath_Predecessor *record ;
-            if (left_block == NULL)
+            size_t i = 0, j = 0 ;
+            while (i < left.count || j < right.count)
             {
-                record = &right_block->records[right_index] ;
-                LG_RpqPath_TemporaryAdvance (&right_block, &right_index) ;
-            }
-            else if (right_block == NULL)
-            {
-                record = &left_block->records[left_index] ;
-                LG_RpqPath_TemporaryAdvance (&left_block, &left_index) ;
-            }
-            else
-            {
-                const LG_RpqPath_Predecessor *left_record =
-                    &left_block->records[left_index] ;
-                const LG_RpqPath_Predecessor *right_record =
-                    &right_block->records[right_index] ;
-                int order = LG_RpqPath_ComparePredecessors (
-                    left_record, right_record) ;
-                record = (order <= 0) ? left_record : right_record ;
-                if (order <= 0)
+                const LG_RpqPath_Predecessor *record ;
+                if (i == left.count) record = &right.head->records[j++] ;
+                else if (j == right.count) record = &left.head->records[i++] ;
+                else
                 {
-                    LG_RpqPath_TemporaryAdvance (&left_block, &left_index) ;
+                    int order = LG_RpqPath_ComparePredecessors (
+                        &left.head->records[i], &right.head->records[j]) ;
+                    record = order <= 0 ? &left.head->records[i] :
+                        &right.head->records[j] ;
+                    if (order <= 0) i++ ;
+                    if (order >= 0) j++ ;
                 }
-                if (order >= 0)
-                {
-                    LG_RpqPath_TemporaryAdvance (&right_block, &right_index) ;
-                }
+                block->records[block->count++] = *record ;
             }
-            if (!LG_RpqPath_TemporaryAppend (&result, &tail, record))
-            {
-                // Partial output remains in the arena until iteration reset.
-                result.head = NULL ;
-                break ;
-            }
+            result.head = block ; result.count = block->count ;
+            result.bloom[0] = left.bloom[0] | right.bloom[0] ;
+            result.bloom[1] = left.bloom[1] | right.bloom[1] ;
         }
     }
-    *(LG_RpqPath_TemporarySet *) z = result ;
+    *(LG_RpqPath_PredecessorSet *) z = result ;
 }
 
-// The scalar bound to the indexed product carries the current label and a
-// borrowed arena pointer.  Binding copies the scalar value, including this
-// pointer; the arena remains alive until all operators and matrices are freed.
 typedef struct
 {
     LG_RpqPath_BlockPool *pool ;
@@ -417,129 +331,57 @@ typedef struct
 }
 LG_RpqPath_PredecessorContext ;
 
-/**
- * @brief Extend an H state set into predecessor records for a graph edge.
- *
- * @param[out] z GraphBLAS output buffer for a TemporarySet handle.
- * @param[in] x StateSet value H[p,j], containing distinct predecessor states q.
- * @param[in] ix Row p of H; unused because C's row already records this state.
- * @param[in] jx Column j of H, the predecessor graph vertex to record.
- * @param[in] y Boolean graph adjacency value in the chosen traversal direction.
- * @param[in] iy Row of the graph operand; unused because jx identifies j.
- * @param[in] jy Destination graph vertex; unused because C's column records it.
- * @param[in] theta Bound PredecessorContext containing the pool and label a.
- *
- * Produces {(q,jx,a) | q belongs to x} when y is true; otherwise the empty
- * set.  H already contains increasing q; jx and a are fixed for this call,
- * so the emitted records are sorted without a separate sorting pass.
- * Newly acquired blocks are private until the result handle is written.
- * A failed allocation records GrB_OUT_OF_MEMORY in the pool and returns an
- * empty handle; the caller checks the flag after all readers finish, before
- * resetting the temporary pool at the end of the iteration.
- */
+// H already contains increasing states. The output count is known before
+// allocation, and all records share jx/label, so one exact-sized sorted block
+// suffices. Bloom is valid before C can be copied into a future P value.
 static void LG_RpqPath_CollectPredecessors
 (
-    void *z,
-    const void *x,
-    GrB_Index ix,
-    GrB_Index jx,
-    const void *y,
-    GrB_Index iy,
-    GrB_Index jy,
-    const void *theta
+    void *z, const void *x, GrB_Index ix, GrB_Index jx,
+    const void *y, GrB_Index iy, GrB_Index jy, const void *theta
 )
 {
-    (void) ix ;
-    (void) iy ;
-    (void) jy ;
+    (void) ix ; (void) iy ; (void) jy ;
     const LG_RpqPath_StateSet *states = x ;
     const LG_RpqPath_PredecessorContext *context = theta ;
-    LG_RpqPath_TemporarySet result = { .pool = context->pool, .head = NULL } ;
-    LG_RpqPath_PredecessorBlock *tail = NULL ;
-
-    if (*(const bool *) y &&
-        atomic_load (&context->pool->error) == GrB_SUCCESS)
+    LG_RpqPath_PredecessorSet result = { .pool = context->pool } ;
+    if (*(const bool *) y && states->count != 0)
     {
-        for (size_t k = 0 ; k < states->count ; k++)
+        LG_RpqPath_Block *block = LG_RpqPath_PoolAcquire (
+            context->pool, states->count) ;
+        if (block != NULL)
         {
-            LG_RpqPath_Predecessor record =
+            for (size_t k = 0 ; k < states->count ; k++)
             {
-                .state = states->states[k],
-                .vertex = jx,
-                .label = context->label
-            } ;
-            if (!LG_RpqPath_TemporaryAppend (&result, &tail, &record))
-            {
-                result.head = NULL ;
-                break ;
+                LG_RpqPath_Predecessor record =
+                    { .state = states->states[k], .vertex = jx,
+                      .label = context->label } ;
+                block->records[k] = record ;
+                uint64_t bits [2] ;
+                LG_RpqPath_BloomBits (&record, bits) ;
+                result.bloom[0] |= bits[0] ; result.bloom[1] |= bits[1] ;
             }
+            block->count = states->count ;
+            result.head = block ; result.count = block->count ;
         }
     }
-    *(LG_RpqPath_TemporarySet *) z = result ;
+    *(LG_RpqPath_PredecessorSet *) z = result ;
 }
 
-//------------------------------------------------------------------------------
-// Stored predecessor sets (P): ownership and operations
-//------------------------------------------------------------------------------
-
-// Each cell is an immutable chain of iteration deltas.  A new block contains
-// only newly discovered triples and points to the previous head.  The separate
-// allocation list owns all blocks until reconstruction finishes; GraphBLAS
-// copies handles without managing the pointed-to memory.
-typedef struct LG_RpqPath_StoredAllocation
-{
-    size_t count ;
-    const struct LG_RpqPath_StoredAllocation *previous ;
-    struct LG_RpqPath_StoredAllocation *allocation_next ;
-    LG_RpqPath_Predecessor records [] ;
-}
-LG_RpqPath_StoredAllocation ;
-
-// P values refer to ordinary heap allocations, never to the temporary arena.
-// count is the total across the chain.  Each block is sorted, not the chain.
-// The 128-bit Bloom filter covers the whole set; positives need exact lookup.
-typedef struct
-{
-    size_t count ;
-    LG_RpqPath_StoredAllocation *allocation ; // NULL denotes the empty set
-    uint64_t bloom [2] ;
-}
-LG_RpqPath_StoredSet ;
-
-// Callbacks may allocate concurrently.  They only prepend to this owner list;
-// nothing is removed or freed until all callbacks have completed.  This is
-// independent of the unchanged fixed-block pool used by temporary C values.
-typedef struct LG_RpqPath_StoredOwner
-{
-    _Atomic (LG_RpqPath_StoredAllocation *) allocations ;
-    atomic_int error ;
-}
-LG_RpqPath_StoredOwner ;
-
-// Bound scalar for P's mixed-type binary operator; indices are not needed.
 typedef struct
 {
     LG_RpqPath_StoredOwner *owner ;
 }
 LG_RpqPath_StoredContext ;
 
-// JIT kernels copy these handles by value; pointees remain owned by the query.
-// Opaque forward declarations suffice because these kernels never dereference
-// the allocator or block pointers. Guards allow multiple UDTs in one kernel.
-#define LG_RPQ_TEMPORARY_TYPE_DEFN \
-    "#include <stddef.h>\n" \
-    "#ifndef LG_RPQ_TEMPORARY_TYPE_DEFINED\n" \
-    "#define LG_RPQ_TEMPORARY_TYPE_DEFINED\n" \
-    "typedef struct { struct LG_RpqPath_BlockPool *pool; " \
-    "struct LG_RpqPath_PredecessorBlock *head; } LG_RpqPath_TemporarySet;\n" \
-    "#endif\n"
-#define LG_RPQ_STORED_TYPE_DEFN \
+// JIT kernels only copy handles. Register exactly this typedef once for both
+// C and P; equal C layouts registered as separate UDTs are not interchangeable.
+#define LG_RPQ_PREDECESSOR_TYPE_DEFN \
     "#include <stddef.h>\n#include <stdint.h>\n" \
-    "#ifndef LG_RPQ_STORED_TYPE_DEFINED\n" \
-    "#define LG_RPQ_STORED_TYPE_DEFINED\n" \
-    "typedef struct { size_t count; " \
-    "struct LG_RpqPath_StoredAllocation *allocation; uint64_t bloom[2]; " \
-    "} LG_RpqPath_StoredSet;\n#endif\n"
+    "#ifndef LG_RPQ_PREDECESSOR_TYPE_DEFINED\n" \
+    "#define LG_RPQ_PREDECESSOR_TYPE_DEFINED\n" \
+    "typedef struct { struct LG_RpqPath_BlockPool *pool; " \
+    "struct LG_RpqPath_Block *head; size_t count; uint64_t bloom[2]; " \
+    "} LG_RpqPath_PredecessorSet;\n#endif\n"
 #define LG_RPQ_PREDECESSOR_CONTEXT_DEFN \
     "#include <stddef.h>\n" \
     "#ifndef LG_RPQ_PREDECESSOR_CONTEXT_DEFINED\n" \
@@ -549,111 +391,29 @@ LG_RpqPath_StoredContext ;
 #define LG_RPQ_STORED_CONTEXT_DEFN \
     "#ifndef LG_RPQ_STORED_CONTEXT_DEFINED\n" \
     "#define LG_RPQ_STORED_CONTEXT_DEFINED\n" \
-    "typedef struct { struct LG_RpqPath_StoredOwner *owner; " \
+    "typedef struct { struct LG_RpqPath_BlockPool *owner; " \
     "} LG_RpqPath_StoredContext;\n#endif\n"
 
-/**
- * @brief Allocate one immutable delta block and register its query owner.
- *
- * @param[in,out] owner Non-NULL owner of the new P buffers.  Concurrent
- *     registrations are allowed; removal is deferred until callbacks finish.
- * @param[in] capacity Number of new triples to store in the block.
- * @param[out] result Receives the registered block, or NULL on failure.
- * @param[out] msg Optional error buffer of at least LAGRAPH_MSG_LEN bytes.
- * @return GrB_SUCCESS or an allocation error.  Registration happens before
- *     the handle can be given to GraphBLAS, so error cleanup never needs to
- *     discover ownership by reading a potentially failed output matrix.
- */
 static int LG_RpqPath_StoredAllocate
 (
-    LG_RpqPath_StoredOwner *owner,
-    size_t capacity,
-    LG_RpqPath_StoredAllocation **result,
-    char *msg
+    LG_RpqPath_StoredOwner *owner, size_t capacity,
+    LG_RpqPath_Block **result, char *msg
 )
 {
-    *result = NULL ;
-    if (capacity > (SIZE_MAX - sizeof (LG_RpqPath_StoredAllocation)) /
-        sizeof (LG_RpqPath_Predecessor))
-    {
-        LG_ERROR_MSG ("stored predecessor set size exceeds addressable memory") ;
-        return (GrB_OUT_OF_MEMORY) ;
-    }
-    size_t bytes = sizeof (LG_RpqPath_StoredAllocation) +
-        capacity * sizeof (LG_RpqPath_Predecessor) ;
-    LG_RpqPath_StoredAllocation *allocation = NULL ;
-    int info = LAGraph_Malloc ((void **) &allocation, 1, bytes, msg) ;
-    if (info != GrB_SUCCESS) return (info) ;
-    allocation->count = capacity ;
-    allocation->previous = NULL ;
-    // Only the new private node's link changes on a retry.  Existing nodes
-    // remain immutable, and none can be freed while registration is active.
-    LG_RpqPath_StoredAllocation *head = atomic_load (&owner->allocations) ;
-    do
-    {
-        allocation->allocation_next = head ;
-    }
-    while (!atomic_compare_exchange_weak (&owner->allocations, &head,
-        allocation)) ;
-    *result = allocation ;
-    return (GrB_SUCCESS) ;
+    int info = LG_RpqPath_BlockAllocate (owner, capacity, result, msg) ;
+    if (info == GrB_SUCCESS) (*result)->count = capacity ;
+    return (info) ;
 }
 
-/**
- * @brief Free all P buffers registered with an owner.
- *
- * @param[in,out] owner Non-NULL initialized owner.  Its list is cleared and
- *     error flag reset; calling again on an empty owner is safe.
- * @pre No callback, surviving matrix value or reconstruction uses the blocks.
- *     This owner is released only on query completion or traversal failure.
- */
 static void LG_RpqPath_StoredRelease (LG_RpqPath_StoredOwner *owner)
 {
-    LG_RpqPath_StoredAllocation *allocation =
-        atomic_exchange (&owner->allocations, NULL) ;
-    while (allocation != NULL)
-    {
-        LG_RpqPath_StoredAllocation *next = allocation->allocation_next ;
-        LAGraph_Free ((void **) &allocation, NULL) ;
-        allocation = next ;
-    }
-    atomic_store (&owner->error, GrB_SUCCESS) ;
+    LG_RpqPath_PoolReset (owner) ;
 }
 
-// SplitMix64 finalizer: unsigned arithmetic is intentional.  The filter is
-// only a negative test; hash collisions never replace exact triple comparison.
-static uint64_t LG_RpqPath_Hash (uint64_t x)
-{
-    x = (x ^ (x >> 30)) * UINT64_C (0xbf58476d1ce4e5b9) ;
-    x = (x ^ (x >> 27)) * UINT64_C (0x94d049bb133111eb) ;
-    return (x ^ (x >> 31)) ;
-}
-
-static void LG_RpqPath_BloomBits
-(
-    const LG_RpqPath_Predecessor *record,
-    uint64_t bits [2]
-)
-{
-    uint64_t h = LG_RpqPath_Hash (record->state +
-        UINT64_C (0x9e3779b97f4a7c15)) ;
-    h = LG_RpqPath_Hash (h ^ record->vertex) ;
-    h = LG_RpqPath_Hash (h ^ (uint64_t) record->label) ;
-    bits[0] = (UINT64_C (1) << (h & 63)) |
-              (UINT64_C (1) << ((h >> 6) & 63)) ;
-    bits[1] = (UINT64_C (1) << ((h >> 12) & 63)) |
-              (UINT64_C (1) << ((h >> 18) & 63)) ;
-}
-
-/**
- * @brief Test membership using Bloom rejection, then binary search per block.
- * @param[in] stored Immutable P snapshot, including its cumulative filter.
- * @param[in] record Triple to find, compared in full on every Bloom positive.
- * @return True exactly when the triple occurs in one of the sorted blocks.
- */
+// Bloom is only a negative test. Positive results always require exact lookup.
 static bool LG_RpqPath_StoredContains
 (
-    const LG_RpqPath_StoredSet *stored,
+    const LG_RpqPath_PredecessorSet *stored,
     const LG_RpqPath_Predecessor *record
 )
 {
@@ -661,151 +421,79 @@ static bool LG_RpqPath_StoredContains
     LG_RpqPath_BloomBits (record, bits) ;
     if ((stored->bloom[0] & bits[0]) != bits[0] ||
         (stored->bloom[1] & bits[1]) != bits[1]) return (false) ;
-
-    for (const LG_RpqPath_StoredAllocation *block = stored->allocation ;
+    for (const LG_RpqPath_Block *block = stored->head ;
          block != NULL ; block = block->previous)
     {
         size_t low = 0, high = block->count ;
         while (low < high)
         {
             size_t mid = low + (high - low) / 2 ;
-            int order = LG_RpqPath_ComparePredecessors (
-                record, &block->records[mid]) ;
+            int order = LG_RpqPath_ComparePredecessors (record, &block->records[mid]) ;
             if (order == 0) return (true) ;
-            if (order < 0) high = mid ;
-            else low = mid + 1 ;
+            if (order < 0) high = mid ; else low = mid + 1 ;
         }
     }
     return (false) ;
 }
 
-/**
- * @brief Return one Boolean per cell, stopping at the first new C triple.
- * @param[out] z Boolean GraphBLAS result.
- * @param[in] x Sorted temporary C set, or the empty substitute scalar.
- * @param[in] y Immutable P snapshot, or the empty substitute scalar.
- */
 static void LG_RpqPath_HasNewPredecessors (void *z, const void *x, const void *y)
 {
-    const LG_RpqPath_TemporarySet *temporary = x ;
-    const LG_RpqPath_StoredSet *stored = y ;
-    for (const LG_RpqPath_PredecessorBlock *block = temporary->head ;
-         block != NULL ; block = block->next)
+    const LG_RpqPath_PredecessorSet *temporary = x, *stored = y ;
+    for (size_t k = 0 ; k < temporary->count ; k++)
     {
-        for (size_t k = 0 ; k < block->count ; k++)
-        {
-            if (!LG_RpqPath_StoredContains (stored, &block->records[k]))
-            {
-                *(bool *) z = true ;
-                return ;
-            }
-        }
+        if (!LG_RpqPath_StoredContains (stored, &temporary->head->records[k]))
+        { *(bool *) z = true ; return ; }
     }
     *(bool *) z = false ;
 }
 
-/**
- * @brief Prepend one block containing C minus old P, sharing the old chain.
- * @param[in] stored Immutable P snapshot; globally sorted order is unnecessary.
- * @param[in] temporary Sorted distinct C records; owns no persistent memory.
- * @param[in,out] owner Query owner of all persistent delta blocks.
- * @param[out] result Updated handle, or the unchanged handle for an empty delta.
- * @param[out] msg Optional allocation error message.
- * @return GrB_SUCCESS or an allocation/size error; old blocks never change.
- */
+// Preserve the original fixed-point traversal: even a C-only value is copied
+// into query-owned memory by eWiseUnion. Adoption is a separate eWiseAdd change.
 static int LG_RpqPath_MergeStoredSet
 (
-    const LG_RpqPath_StoredSet *stored,
-    const LG_RpqPath_TemporarySet *temporary,
-    LG_RpqPath_StoredOwner *owner,
-    LG_RpqPath_StoredSet *result,
-    char *msg
+    const LG_RpqPath_PredecessorSet *stored,
+    const LG_RpqPath_PredecessorSet *temporary,
+    LG_RpqPath_StoredOwner *owner, LG_RpqPath_PredecessorSet *result, char *msg
 )
 {
     *result = *stored ;
     size_t added = 0 ;
-    // Count first so duplicate-heavy updates do not reserve space for old
-    // triples.  Recheck against the same immutable snapshot when filling.
-    for (const LG_RpqPath_PredecessorBlock *block = temporary->head ;
-         block != NULL ; block = block->next)
+    for (size_t k = 0 ; k < temporary->count ; k++)
     {
-        for (size_t k = 0 ; k < block->count ; k++)
-        {
-            if (LG_RpqPath_StoredContains (stored, &block->records[k])) continue ;
-            if (added == SIZE_MAX - stored->count)
-            {
-                LG_ERROR_MSG ("stored predecessor count exceeds addressable memory") ;
-                return (GrB_OUT_OF_MEMORY) ;
-            }
-            added++ ;
-        }
+        if (LG_RpqPath_StoredContains (stored, &temporary->head->records[k])) continue ;
+        if (added == SIZE_MAX - stored->count) return (GrB_OUT_OF_MEMORY) ;
+        added++ ;
     }
     if (added == 0) return (GrB_SUCCESS) ;
-
-    LG_RpqPath_StoredAllocation *delta = NULL ;
+    LG_RpqPath_Block *delta = NULL ;
     int info = LG_RpqPath_StoredAllocate (owner, added, &delta, msg) ;
     if (info != GrB_SUCCESS) return (info) ;
-    delta->previous = stored->allocation ;
+    delta->previous = stored->head ;
     size_t used = 0 ;
-    for (const LG_RpqPath_PredecessorBlock *block = temporary->head ;
-         block != NULL ; block = block->next)
+    for (size_t k = 0 ; k < temporary->count ; k++)
     {
-        for (size_t k = 0 ; k < block->count ; k++)
-        {
-            const LG_RpqPath_Predecessor *record = &block->records[k] ;
-            if (LG_RpqPath_StoredContains (stored, record)) continue ;
-            delta->records[used++] = *record ;
-            uint64_t bits [2] ;
-            LG_RpqPath_BloomBits (record, bits) ;
-            result->bloom[0] |= bits[0] ;
-            result->bloom[1] |= bits[1] ;
-        }
+        const LG_RpqPath_Predecessor *record = &temporary->head->records[k] ;
+        if (LG_RpqPath_StoredContains (stored, record)) continue ;
+        delta->records[used++] = *record ;
     }
-    result->count += added ;
-    result->allocation = delta ;
+    result->pool = NULL ;
+    result->count += added ; result->head = delta ;
+    result->bloom[0] |= temporary->bloom[0] ;
+    result->bloom[1] |= temporary->bloom[1] ;
     return (GrB_SUCCESS) ;
 }
 
-/**
- * @brief Extend an immutable P chain with one block of new C triples.
- *
- * @param[out] z StoredSet handle sharing old blocks and owning its new delta.
- * @param[in] x TemporarySet from C, or the empty substitute scalar.
- * @param[in] ix Row of x; unused because records contain all required fields.
- * @param[in] jx Column of x; unused.
- * @param[in] y StoredSet from the old P, or the empty substitute scalar.
- * @param[in] iy Row of y; unused.
- * @param[in] jy Column of y; unused.
- * @param[in] theta Non-NULL bound StoredContext with the query block owner.
- *
- * Used by eWiseUnion at every position of C union P, including P-only cells.
- * Only new records are copied; old blocks are shared, never modified or freed.
- * Input handles are captured before writing z, which may alias an input.
- * On failure the result is empty and the owner's error flag is set.  After
- * waiting for P, the caller checks that flag before accepting the new P.
- */
 static void LG_RpqPath_MergePredecessors
 (
-    void *z,
-    const void *x,
-    GrB_Index ix,
-    GrB_Index jx,
-    const void *y,
-    GrB_Index iy,
-    GrB_Index jy,
-    const void *theta
+    void *z, const void *x, GrB_Index ix, GrB_Index jx,
+    const void *y, GrB_Index iy, GrB_Index jy, const void *theta
 )
 {
-    (void) ix ;
-    (void) jx ;
-    (void) iy ;
-    (void) jy ;
-    LG_RpqPath_TemporarySet temporary =
-        *(const LG_RpqPath_TemporarySet *) x ;
-    LG_RpqPath_StoredSet stored = *(const LG_RpqPath_StoredSet *) y ;
+    (void) ix ; (void) jx ; (void) iy ; (void) jy ;
+    LG_RpqPath_PredecessorSet temporary = *(const LG_RpqPath_PredecessorSet *) x ;
+    LG_RpqPath_PredecessorSet stored = *(const LG_RpqPath_PredecessorSet *) y ;
     const LG_RpqPath_StoredContext *context = theta ;
-    LG_RpqPath_StoredSet result = { .count = 0, .allocation = NULL } ;
-
+    LG_RpqPath_PredecessorSet result = { 0 } ;
     if (atomic_load (&context->owner->error) == GrB_SUCCESS)
     {
         int info = LG_RpqPath_MergeStoredSet (&stored, &temporary,
@@ -813,12 +501,11 @@ static void LG_RpqPath_MergePredecessors
         if (info != GrB_SUCCESS)
         {
             int expected = GrB_SUCCESS ;
-            atomic_compare_exchange_strong (&context->owner->error,
-                &expected, info) ;
-            result = (LG_RpqPath_StoredSet) { .count = 0, .allocation = NULL } ;
+            atomic_compare_exchange_strong (&context->owner->error, &expected, info) ;
+            result = (LG_RpqPath_PredecessorSet) { 0 } ;
         }
     }
-    *(LG_RpqPath_StoredSet *) z = result ;
+    *(LG_RpqPath_PredecessorSet *) z = result ;
 }
 
 //------------------------------------------------------------------------------
@@ -837,8 +524,7 @@ typedef struct
     GrB_Matrix *N ;                  // prepared NFA decomposition
 
     GrB_Type state_set_type ;        // H value: header and room for nr states
-    GrB_Type temporary_set_type ;    // C value: handle to temporary blocks
-    GrB_Type stored_set_type ;       // P value: immutable chain and Bloom filter
+    GrB_Type predecessor_set_type ;  // shared C/P handle, one registered UDT
 
     // Traversal matrices are local to Traverse, never stored in this context.
 }
@@ -855,8 +541,7 @@ static void LG_RpqPath_Free (LG_RpqPath_Workspace **workspace)
     if (workspace == NULL || *workspace == NULL) return ;
     LG_RpqPath_Workspace *work = *workspace ;
     GrB_free (&work->state_set_type) ;
-    GrB_free (&work->temporary_set_type) ;
-    GrB_free (&work->stored_set_type) ;
+    GrB_free (&work->predecessor_set_type) ;
     LAGraph_Free ((void **) &work->A, NULL) ;
     LAGraph_Free ((void **) &work->N, NULL) ;
     LAGraph_Free ((void **) workspace, NULL) ;
@@ -969,12 +654,9 @@ int LG_RpqPath_Init
             "typedef struct { size_t count; size_t capacity; } %s;\n", state_name) ;
     GRB_TRY (GxB_Type_new (&work->state_set_type, state_set_size,
         state_name, state_defn)) ;
-    GRB_TRY (GxB_Type_new (&work->temporary_set_type,
-        sizeof (LG_RpqPath_TemporarySet), "LG_RpqPath_TemporarySet",
-        LG_RPQ_TEMPORARY_TYPE_DEFN)) ;
-    GRB_TRY (GxB_Type_new (&work->stored_set_type,
-        sizeof (LG_RpqPath_StoredSet), "LG_RpqPath_StoredSet",
-        LG_RPQ_STORED_TYPE_DEFN)) ;
+    GRB_TRY (GxB_Type_new (&work->predecessor_set_type,
+        sizeof (LG_RpqPath_PredecessorSet), "LG_RpqPath_PredecessorSet",
+        LG_RPQ_PREDECESSOR_TYPE_DEFN)) ;
 
     *workspace = work ;
     return (GrB_SUCCESS) ;
@@ -1127,10 +809,10 @@ static int LG_RpqPath_CreatePredecessorOperators
 {
     int info = GrB_SUCCESS ;
     info = GrB_BinaryOp_new (&ops->predecessor_union, LG_RpqPath_UnionPredecessors,
-        work->temporary_set_type, work->temporary_set_type,
-        work->temporary_set_type) ;
+        work->predecessor_set_type, work->predecessor_set_type,
+        work->predecessor_set_type) ;
     if (info != GrB_SUCCESS) return (info) ;
-    LG_RpqPath_TemporarySet empty_predecessor_set =
+    LG_RpqPath_PredecessorSet empty_predecessor_set =
         { .pool = pool, .head = NULL } ;
     info = GrB_Monoid_new_UDT (&ops->predecessor_union_monoid,
         ops->predecessor_union, &empty_predecessor_set) ;
@@ -1140,7 +822,7 @@ static int LG_RpqPath_CreatePredecessorOperators
         LG_RPQ_PREDECESSOR_CONTEXT_DEFN) ;
     if (info != GrB_SUCCESS) return (info) ;
     info = GxB_IndexBinaryOp_new (&ops->collect_predecessors,
-        LG_RpqPath_CollectPredecessors, work->temporary_set_type,
+        LG_RpqPath_CollectPredecessors, work->predecessor_set_type,
         work->state_set_type, GrB_BOOL, ops->predecessor_context_type,
         "LG_RpqPath_CollectPredecessors", NULL) ;
     if (info != GrB_SUCCESS) return (info) ;
@@ -1154,10 +836,10 @@ static int LG_RpqPath_CreatePredecessorOperators
 }
 
 /**
- * @brief Create the mixed operators and empty scalars for P and the new frontier.
+ * @brief Create the shared-type operators and empty scalars for P and the new frontier.
  * @param[in,out] ops Non-NULL bundle with zero accumulation handles.  Partial
  *     setup remains registered here for FreeOperators on failure.
- * @param[in] work Borrowed temporary/stored predecessor value types from Init.
+ * @param[in] work Borrowed shared predecessor value type from Init.
  * @param[in] pool Non-NULL arena borrowed by the empty temporary-set scalar.
  * @return GrB_SUCCESS or a GraphBLAS error.  The stored-set merger is bound to
  *     the persistent block owner separately, before traversal starts.
@@ -1170,28 +852,28 @@ static int LG_RpqPath_CreateAccumulationOperators
 )
 {
     int info = GrB_SUCCESS ;
-    LG_RpqPath_TemporarySet empty_predecessor_set =
+    LG_RpqPath_PredecessorSet empty_predecessor_set =
         { .pool = pool, .head = NULL } ;
     info = GrB_BinaryOp_new (&ops->has_new_predecessors,
         LG_RpqPath_HasNewPredecessors, GrB_BOOL,
-        work->temporary_set_type, work->stored_set_type) ;
+        work->predecessor_set_type, work->predecessor_set_type) ;
     if (info != GrB_SUCCESS) return (info) ;
     info = GxB_Type_new (&ops->stored_context_type,
         sizeof (LG_RpqPath_StoredContext), "LG_RpqPath_StoredContext",
         LG_RPQ_STORED_CONTEXT_DEFN) ;
     if (info != GrB_SUCCESS) return (info) ;
     info = GxB_IndexBinaryOp_new (&ops->merge_predecessors,
-        LG_RpqPath_MergePredecessors, work->stored_set_type,
-        work->temporary_set_type, work->stored_set_type, ops->stored_context_type,
+        LG_RpqPath_MergePredecessors, work->predecessor_set_type,
+        work->predecessor_set_type, work->predecessor_set_type, ops->stored_context_type,
         "LG_RpqPath_MergePredecessors", NULL) ;
     if (info != GrB_SUCCESS) return (info) ;
-    info = GrB_Scalar_new (&ops->empty_temporary, work->temporary_set_type) ;
+    info = GrB_Scalar_new (&ops->empty_temporary, work->predecessor_set_type) ;
     if (info != GrB_SUCCESS) return (info) ;
     info = GrB_Scalar_setElement_UDT (ops->empty_temporary, &empty_predecessor_set) ;
     if (info != GrB_SUCCESS) return (info) ;
-    info = GrB_Scalar_new (&ops->empty_stored, work->stored_set_type) ;
+    info = GrB_Scalar_new (&ops->empty_stored, work->predecessor_set_type) ;
     if (info != GrB_SUCCESS) return (info) ;
-    LG_RpqPath_StoredSet empty_stored_set = { .count = 0, .allocation = NULL } ;
+    LG_RpqPath_PredecessorSet empty_stored_set = { .count = 0, .head = NULL } ;
     info = GrB_Scalar_setElement_UDT (ops->empty_stored, &empty_stored_set) ;
     if (info != GrB_SUCCESS) return (info) ;
 
@@ -1335,7 +1017,7 @@ int LG_RpqPath_Traverse
         &ops, &stored_owner) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
 
-    info = GrB_Matrix_new (&P, work->stored_set_type, work->nr, work->ng) ;
+    info = GrB_Matrix_new (&P, work->predecessor_set_type, work->nr, work->ng) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
     info = GrB_Matrix_dup (&frontier, roots) ;
     if (info != GrB_SUCCESS) goto traversal_cleanup ;
@@ -1353,7 +1035,7 @@ int LG_RpqPath_Traverse
 
         info = GrB_Matrix_new (&H, work->state_set_type, work->nr, work->ng) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
-        info = GrB_Matrix_new (&C, work->temporary_set_type,
+        info = GrB_Matrix_new (&C, work->predecessor_set_type,
             work->nr, work->ng) ;
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
         info = GrB_Matrix_new (&next_frontier, GrB_BOOL, work->nr, work->ng) ;
@@ -1397,7 +1079,7 @@ int LG_RpqPath_Traverse
         if (info != GrB_SUCCESS) goto iteration_cleanup ;
 
         // 4. Extend P with one delta block per changed cell.  P-only cells
-        // reuse their old handles; eWiseUnion also converts C-only values.
+        // reuse their old handles; eWiseUnion also copies C-only records into query-owned blocks.
         if (frontier_nvals != 0)
         {
             updating_P = true ;
@@ -2046,7 +1728,7 @@ static int LG_RpqPath_PrepareCell
         work->load_head = cell->load_next ;
         cell->scheduled = false ;
         bool root = false ;
-        LG_RpqPath_StoredSet predecessors = { 0 } ;
+        LG_RpqPath_PredecessorSet predecessors = { 0 } ;
         int info = GrB_Matrix_extractElement_BOOL (&root, work->roots,
             cell->state, cell->vertex) ;
         if (info != GrB_SUCCESS && info != GrB_NO_VALUE) return (info) ;
@@ -2054,7 +1736,7 @@ static int LG_RpqPath_PrepareCell
             cell->state, cell->vertex) ;
         if (info != GrB_SUCCESS && info != GrB_NO_VALUE) return (info) ;
         cell->loaded = true ;
-        for (const LG_RpqPath_StoredAllocation *block = predecessors.allocation ;
+        for (const LG_RpqPath_Block *block = predecessors.head ;
              block != NULL ; block = block->previous)
         {
             for (size_t k = 0 ; k < block->count ; k++)
