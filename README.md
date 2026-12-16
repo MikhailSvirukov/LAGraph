@@ -3,6 +3,30 @@
 
 # LAGraph
 
+## RPQ matrix-list implementation
+
+This fork's `main` branch contains the uninstrumented RPQ matrix-list algorithm.
+The `profile` branch contains the corresponding implementation with internal
+operation, matrix-storage and path-reconstruction metrics. The first phase retains
+immutable candidate matrices C_i and tracks discovered configurations in Boolean
+Seen; reconstruction reads their predecessor records and memoized path prefixes.
+Both matrix products use GraphBLAS AUTO.
+
+The companion [rpq-bench repository](https://github.com/MikhailSvirukov/rpq-bench)
+uses the same `main` and `profile` branch names and pins matching LAGraph commits.
+Its English README documents build commands, prepared graph/query formats,
+reconstruction limits, failure recovery and profiling. RPQ experiments pin upstream
+GraphBLAS `be04a0e42b4f074fac159ead9d5840880b2704cd`, including the required fixes.
+
+This checkout is the **profile** variant. The companion benchmark's `profile`
+branch contains `scripts/rpq_profile_report.py`, which converts one internal dump
+into small numbered TSV tables and a readable README. Its `docs/profiling/`
+directory includes current column definitions and the historical 15.11.26
+instructions. The low-level aggregator is also available here as
+`experimental/benchmark/rpq_profile.py`.
+
+## Upstream LAGraph
+
 LAGraph is a library plus a test harness for collecting algorithms that
 use GraphBLAS.
 
